@@ -353,10 +353,10 @@ class LocalWhisperTranscriber:
             avg_logprob = sum(s.avg_logprob for s in seg_list) / len(seg_list)
             conf = float(np.exp(avg_logprob))
 
-            logger.debug(f"[WHISPER] Transcribed in {elapsed:.2f}s: '{text}' (conf={conf:.2f})")
+            logger.debug(f"[WHISPER] Transcription completed in {elapsed:.2f}s (conf={conf:.2f})")
             return text, conf
-        except Exception as e:
-            logger.debug(f"[WHISPER] Transcription error: {e}")
+        except Exception:
+            logger.debug("[WHISPER] Transcription failed.")
             return "", 0.0
 
 

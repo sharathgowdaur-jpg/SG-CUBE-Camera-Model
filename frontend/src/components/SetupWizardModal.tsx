@@ -21,6 +21,7 @@ import {
   Unlock,
 } from "lucide-react";
 import type { DiagnosticResult, SetupStatus } from "@/types";
+import { bridgeFetch } from "../lib/bridgeApi";
 
 interface SetupWizardModalProps {
   isOpen: boolean;
@@ -200,7 +201,7 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = ({
     setIsSettingUpVault(true);
     setVaultMsg(null);
     try {
-      const res = await fetch(`${getHttpBase()}/api/vault/setup`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/setup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ master_password: vaultMasterPw }),

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import type { BackendState, AssistantState, NavTab } from "@/types";
+import { bridgeFetch, getBridgeToken } from "../lib/bridgeApi";
 
 const INITIAL_STATE: BackendState = {
   state: "IDLE",
@@ -76,7 +77,7 @@ export function useBackend() {
   // Poll HTTP status once at start or when offline
   const fetchStatus = useCallback(async () => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/status`);
+      const res = await bridgeFetch(`${getHttpBase()}/api/status`);
       if (res.ok) {
         const json = await res.json();
         setData((prev) => ({
@@ -107,7 +108,7 @@ export function useBackend() {
       wsRef.current.send(JSON.stringify({ action, ...payload }));
     } else {
       // Fallback to REST POST
-      fetch(`${getHttpBase()}/api/action`, {
+      bridgeFetch(`${getHttpBase()}/api/action`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, ...payload }),
@@ -123,7 +124,7 @@ export function useBackend() {
   // Setup Wizard APIs
   const fetchSetupStatus = useCallback(async () => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/setup/status`);
+      const res = await bridgeFetch(`${getHttpBase()}/api/setup/status`);
       if (res.ok) {
         return await res.json();
       }
@@ -135,7 +136,7 @@ export function useBackend() {
 
   const saveUserName = useCallback(async (userName: string, userDisplayName?: string) => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/setup/user-name`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/setup/user-name`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ user_name: userName, user_display_name: userDisplayName || userName }),
@@ -152,7 +153,7 @@ export function useBackend() {
 
   const testApiKey = useCallback(async (apiKey: string) => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/setup/api-key/test`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/setup/api-key/test`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ api_key: apiKey }),
@@ -165,7 +166,7 @@ export function useBackend() {
 
   const saveApiKey = useCallback(async (apiKey: string, slot: number = 1) => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/setup/api-key/save`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/setup/api-key/save`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ api_key: apiKey, slot }),
@@ -182,7 +183,7 @@ export function useBackend() {
 
   const removeApiKey = useCallback(async (slot: number = 1) => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/setup/api-key/remove`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/setup/api-key/remove`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ slot }),
@@ -199,7 +200,7 @@ export function useBackend() {
 
   const runDiagnostics = useCallback(async () => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/setup/diagnostics`);
+      const res = await bridgeFetch(`${getHttpBase()}/api/setup/diagnostics`);
       if (res.ok) {
         return await res.json();
       }
@@ -211,7 +212,7 @@ export function useBackend() {
 
   const completeSetup = useCallback(async () => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/setup/complete`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/setup/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -228,7 +229,7 @@ export function useBackend() {
 
   const resetSetup = useCallback(async () => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/setup/reset`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/setup/reset`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -244,7 +245,7 @@ export function useBackend() {
 
   const fetchApiUsage = useCallback(async () => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/usage`);
+      const res = await bridgeFetch(`${getHttpBase()}/api/usage`);
       if (res.ok) {
         const json = await res.json();
         setData((prev) => ({ ...prev, apiUsage: json }));
@@ -258,7 +259,7 @@ export function useBackend() {
 
   const refreshApiUsage = useCallback(async () => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/usage/refresh`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/usage/refresh`, {
         method: "POST",
       });
       if (res.ok) {
@@ -274,7 +275,7 @@ export function useBackend() {
 
   const setCameraMonitoring = useCallback(async (enabled: boolean) => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/camera/monitoring`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/camera/monitoring`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
@@ -301,7 +302,7 @@ export function useBackend() {
 
   const describeSceneNow = useCallback(async () => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/camera/describe`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/camera/describe`, {
         method: "POST",
       });
       if (res.ok) {
@@ -320,16 +321,18 @@ export function useBackend() {
 
     let unmounted = false;
 
-    function connectWs() {
+    async function connectWs() {
       if (unmounted) return;
       try {
+        const token = await getBridgeToken(getHttpBase());
+        if (unmounted) return;
         const url = getWsUrl();
         const ws = new WebSocket(url);
         wsRef.current = ws;
 
         ws.onopen = () => {
           if (unmounted) return;
-          setIsConnected(true);
+          ws.send(JSON.stringify({ type: "AUTH", token }));
         };
 
         ws.onmessage = (event) => {
@@ -337,6 +340,7 @@ export function useBackend() {
           try {
             const msg = JSON.parse(event.data);
             if (msg.type === "STATE_UPDATE" || msg.type === "STATUS") {
+              setIsConnected(true);
               setData((prev) => ({
                 ...prev,
                 state: msg.state || prev.state,
@@ -402,7 +406,7 @@ export function useBackend() {
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       clearInterval(interval);
     };
-  }, [fetchStatus, getWsUrl]);
+  }, [fetchStatus, getHttpBase, getWsUrl]);
 
   return {
     data,

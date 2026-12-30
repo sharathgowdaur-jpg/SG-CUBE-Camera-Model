@@ -78,6 +78,19 @@ class TestSecureVaultController(unittest.TestCase):
         self.assertTrue(self.controller.is_unlocked())
         self.assertEqual(self.controller.state, ControllerState.UNLOCKED)
 
+    def test_setup_cannot_replace_existing_verifier_or_records(self):
+        original_password = "MASTER_PASSPHRASE_ALPHA_123"
+        self.assertTrue(self.controller.setup_vault(original_password))
+        self.assertTrue(self.controller.save_secure_record("existing", "retained secret"))
+
+        self.assertFalse(self.controller.setup_vault("ATTACKER_REPLACEMENT_PASSWORD"))
+        self.assertEqual(self.controller.retrieve_secure_record("existing"), "retained secret")
+
+        self.controller.lock()
+        self.assertFalse(self.controller.authenticate("ATTACKER_REPLACEMENT_PASSWORD"))
+        self.assertTrue(self.controller.authenticate(original_password))
+        self.assertEqual(self.controller.retrieve_secure_record("existing"), "retained secret")
+
     # =========================================================================
     # 2. CONTROLLER SAVE, RETRIEVE & DELETE LIFECYCLE
     # =========================================================================

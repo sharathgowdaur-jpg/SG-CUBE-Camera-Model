@@ -101,6 +101,17 @@ class TestSecureVaultHardening(unittest.TestCase):
         self.assertEqual(len(key), 32)
         self.assertTrue(self.auth.is_authenticated())
 
+    def test_lockout_survives_authenticator_restart(self):
+        self.auth.setup("TEST_CORRECT_PASSPHRASE_123")
+        self.auth.lock()
+        for password in ("WRONG_1", "WRONG_2", "WRONG_3"):
+            self.assertFalse(self.auth.verify(password)[0])
+        self.assertTrue(self.auth.is_locked_out()[0])
+
+        restarted_auth = VaultAuthenticator(verifier_file=self.verifier_file)
+        self.assertTrue(restarted_auth.is_locked_out()[0])
+        self.assertFalse(restarted_auth.verify("TEST_CORRECT_PASSPHRASE_123")[0])
+
     # =========================================================================
     # 2. TAMPER DETECTION & CIPHERTEXT INTEGRITY TESTS (AES-256-GCM)
     # =========================================================================

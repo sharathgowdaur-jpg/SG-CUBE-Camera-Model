@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { X, Glasses, Bluetooth, Video, ShieldCheck, RefreshCw } from "lucide-react";
+import { bridgeFetch } from "../lib/bridgeApi";
 
 interface GlassesModalProps {
   isOpen: boolean;
@@ -20,7 +21,7 @@ export const GlassesModal: React.FC<GlassesModalProps> = ({ isOpen, onClose, get
   const fetchStatus = async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${getHttpBase()}/api/glasses/status`);
+      const res = await bridgeFetch(`${getHttpBase()}/api/glasses/status`);
       if (res.ok) {
         const json = await res.json();
         setStatus(json);
@@ -36,7 +37,7 @@ export const GlassesModal: React.FC<GlassesModalProps> = ({ isOpen, onClose, get
     setLoading(true);
     setFeedback("Connecting to Ray-Ban Meta BLE interface...");
     try {
-      const res = await fetch(`${getHttpBase()}/api/action`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/action`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "TOGGLE_GLASSES" }),

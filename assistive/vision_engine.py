@@ -1,3 +1,6 @@
+import ast
+import math
+import operator
 import os
 import re
 import uuid
@@ -107,6 +110,49 @@ from .screenshot_controller import get_screenshot_controller, ScreenshotControll
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_DATA_DIR = os.path.join(PROJECT_ROOT, "data")
+
+
+def _safe_arithmetic(expression: str):
+    if not expression or len(expression) > 256:
+        raise ValueError("Invalid arithmetic expression.")
+
+    tree = ast.parse(expression, mode="eval")
+    if len(list(ast.walk(tree))) > 64:
+        raise ValueError("Arithmetic expression is too complex.")
+
+    binary_ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.Pow: operator.pow,
+    }
+    unary_ops = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+    def evaluate(node):
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body)
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            value = node.value
+        elif isinstance(node, ast.UnaryOp) and type(node.op) in unary_ops:
+            value = unary_ops[type(node.op)](evaluate(node.operand))
+        elif isinstance(node, ast.BinOp) and type(node.op) in binary_ops:
+            left = evaluate(node.left)
+            right = evaluate(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("Exponent is too large.")
+            value = binary_ops[type(node.op)](left, right)
+        else:
+            raise ValueError("Unsupported arithmetic expression.")
+
+        if not isinstance(value, (int, float)) or abs(value) > 1e100:
+            raise ValueError("Arithmetic result is out of range.")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("Arithmetic result is not finite.")
+        return value
+
+    return evaluate(tree)
+
 
 class VisionEngine:
     """
@@ -2707,7 +2753,7 @@ class VisionEngine:
                 clean_expr = clean_expr.replace("divided by", "/").replace("plus", "+").replace("minus", "-")
                 clean_expr = re.sub(r'[^0-9+\-*/().]', '', clean_expr)
                 if clean_expr:
-                    result = eval(clean_expr, {"__builtins__": None}, {})
+                    result = _safe_arithmetic(clean_expr)
                     if isinstance(result, float) and result.is_integer():
                         result = int(result)
                     elif isinstance(result, float):

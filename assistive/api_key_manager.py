@@ -3,6 +3,7 @@ import sys
 import json
 import time
 import base64
+import secrets
 import google.genai as genai
 from typing import Optional, Tuple, List, Dict
 
@@ -42,8 +43,6 @@ _DPAPI_PREFIX = "dpapi:"
 # other program running as the same user cannot be swapped into the .dat file.
 _DPAPI_ENTROPY = b"SG-CUBE::multi_api_credentials::v2"
 
-_fallback_warning_shown = False
-
 def _dpapi_available() -> bool:
     """ True when Windows DPAPI can be used to encrypt credentials """
     if os.name != "nt":
@@ -60,27 +59,21 @@ def _obfuscate(text: str) -> str:
 
     On Windows this is DPAPI (CryptProtectData), which ties the ciphertext to the
     logged-in Windows account: copying multi_api_credentials.dat to another user or
-    machine yields nothing. Where DPAPI is unavailable it falls back to the previous
-    base64 encoding and says so once, because base64 is encoding, not encryption.
+    machine yields nothing. Never persist new credentials if DPAPI is unavailable.
     """
-    global _fallback_warning_shown
     if not text:
         return ""
 
-    if _dpapi_available():
-        try:
-            import win32crypt
-            blob = win32crypt.CryptProtectData(
-                text.encode("utf-8"), "SG CUBE API key", _DPAPI_ENTROPY, None, None, 0
-            )
-            return _DPAPI_PREFIX + base64.b64encode(blob).decode("utf-8")
-        except Exception as e:
-            print(f"[API-KEY-WARN] DPAPI encryption failed ({e}); falling back to base64.")
-    elif not _fallback_warning_shown:
-        _fallback_warning_shown = True
-        print("[API-KEY-WARN] DPAPI unavailable - credentials are base64-encoded, not encrypted.")
-
-    return base64.b64encode(text.encode("utf-8")).decode("utf-8")
+    if not _dpapi_available():
+        raise RuntimeError("Secure API-key storage is unavailable.")
+    try:
+        import win32crypt
+        blob = win32crypt.CryptProtectData(
+            text.encode("utf-8"), "SG CUBE API key", _DPAPI_ENTROPY, None, None, 0
+        )
+        return _DPAPI_PREFIX + base64.b64encode(blob).decode("utf-8")
+    except Exception as exc:
+        raise RuntimeError("Secure API-key encryption failed.") from exc
 
 def _deobfuscate(encoded: str) -> str:
     """ Reads a stored credential written by either scheme """
@@ -148,8 +141,8 @@ class APIKeyManager:
                     prio_data = data.get("priority", [1, 2, 3])
                     if isinstance(prio_data, list) and all(p in (1, 2, 3) for p in prio_data):
                         self.priority = prio_data
-            except Exception as e:
-                print(f"[API-KEY-ERROR] Error loading multi-key file: {e}")
+            except Exception:
+                print("[API-KEY-ERROR] Unable to load saved API-key settings.")
 
             # One-time in-place upgrade of a base64 file left by an older build. Runs
             # after the read handle is closed, and only when every stored value came
@@ -174,46 +167,76 @@ class APIKeyManager:
 
     def save_all_credentials(self) -> bool:
         """ Saves all keys and priority settings obfuscated to disk """
+        temp_file = None
         try:
             data = {
                 "keys": {str(k): _obfuscate(v) for k, v in self.keys.items()},
                 "priority": self.priority
             }
-            with open(self.cred_file, "w", encoding="utf-8") as f:
+            temp_file = os.path.join(self.pref_dir, f"tmp_credentials_{secrets.token_hex(6)}.dat")
+            with open(temp_file, "w", encoding="utf-8") as f:
                 json.dump(data, f)
-            print("[API-KEY] Multi-API-Key credentials saved successfully.")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_file, self.cred_file)
+            print("[API-KEY] Secure API-key settings saved.")
             return True
-        except Exception as e:
-            print(f"[API-KEY-ERROR] Error saving multi-key credential file: {e}")
+        except Exception:
+            print("[API-KEY-ERROR] Secure API-key settings could not be saved.")
             return False
+        finally:
+            if temp_file and os.path.exists(temp_file):
+                try:
+                    os.unlink(temp_file)
+                except OSError:
+                    pass
 
     def set_key(self, key_num: int, api_key: str) -> bool:
         """ Sets a specific API key (1, 2, or 3) and persists to disk """
         if key_num not in (1, 2, 3):
             return False
         clean_key = api_key.strip() if api_key else ""
+        previous_key = self.keys[key_num]
+        previous_cooldown = self.key_cooldowns.get(key_num)
         self.keys[key_num] = clean_key
         # Clear any cooldown on key update
         if key_num in self.key_cooldowns:
             del self.key_cooldowns[key_num]
-        return self.save_all_credentials()
+        if self.save_all_credentials():
+            return True
+        self.keys[key_num] = previous_key
+        if previous_cooldown is not None:
+            self.key_cooldowns[key_num] = previous_cooldown
+        return False
 
     def clear_key(self, key_num: int) -> bool:
         """ Clears a specific key slot (1, 2, or 3) """
         if key_num in (1, 2, 3):
+            previous_key = self.keys[key_num]
+            previous_cooldown = self.key_cooldowns.get(key_num)
+            previous_active_key_num = self.active_key_num
             self.keys[key_num] = ""
             if key_num in self.key_cooldowns:
                 del self.key_cooldowns[key_num]
             if self.active_key_num == key_num:
                 self.active_key_num = None
-            return self.save_all_credentials()
+            if self.save_all_credentials():
+                return True
+            self.keys[key_num] = previous_key
+            if previous_cooldown is not None:
+                self.key_cooldowns[key_num] = previous_cooldown
+            self.active_key_num = previous_active_key_num
+            return False
         return False
 
     def set_priority(self, new_priority: List[int]) -> bool:
         """ Updates key priority order (e.g. [2, 1, 3]) """
         if isinstance(new_priority, list) and set(new_priority) == {1, 2, 3}:
+            previous_priority = self.priority
             self.priority = new_priority
-            return self.save_all_credentials()
+            if self.save_all_credentials():
+                return True
+            self.priority = previous_priority
         return False
 
     def get_masked_key(self, key_num: int = 1) -> str:
