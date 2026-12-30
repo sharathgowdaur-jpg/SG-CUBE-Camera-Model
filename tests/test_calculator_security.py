@@ -22,4 +22,3 @@ def test_safe_arithmetic_preserves_supported_calculations():
 def test_safe_arithmetic_rejects_unsafe_or_unbounded_expressions(expression):
     with pytest.raises((ValueError, SyntaxError, ZeroDivisionError)):
         _safe_arithmetic(expression)
-
