@@ -49,6 +49,48 @@ def test_bridge_leaves_unrelated_processes_alone():
         assert mock_proc.terminate.called is False
 
 
+def test_stale_instance_cleanup_uses_argument_lists_and_exact_application_script():
+    from visionclaw_gui import _cleanup_stale_instance_on_port
+
+    script = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "visionclaw_gui.py"))
+    process = MagicMock()
+    process.name.return_value = "python.exe"
+    process.cmdline.return_value = ["python.exe", script]
+    netstat = "  TCP    127.0.0.1:49152    0.0.0.0:0    LISTENING    45678\r\n"
+
+    with patch("visionclaw_gui.subprocess.check_output", return_value=netstat) as check_output, \
+         patch("psutil.Process", return_value=process), \
+         patch("visionclaw_gui.time.sleep"):
+        _cleanup_stale_instance_on_port(49152)
+
+    assert check_output.call_args.args[0] == ["netstat", "-ano", "-p", "tcp"]
+    assert check_output.call_args.kwargs.get("shell") is not True
+    process.terminate.assert_called_once_with()
+
+
+def test_stale_instance_cleanup_does_not_kill_unrelated_python_processes():
+    from visionclaw_gui import _cleanup_stale_instance_on_port
+
+    process = MagicMock()
+    process.name.return_value = "python.exe"
+    process.cmdline.return_value = ["python.exe", "unrelated_server.py"]
+    netstat = "  TCP    127.0.0.1:49152    0.0.0.0:0    LISTENING    45678\r\n"
+
+    with patch("visionclaw_gui.subprocess.check_output", return_value=netstat), \
+         patch("psutil.Process", return_value=process):
+        _cleanup_stale_instance_on_port(49152)
+
+    process.terminate.assert_not_called()
+
+
+def test_stale_instance_cleanup_rejects_non_numeric_ports():
+    from visionclaw_gui import _cleanup_stale_instance_on_port
+
+    with patch("visionclaw_gui.subprocess.check_output") as check_output:
+        _cleanup_stale_instance_on_port("49152;taskkill")
+    check_output.assert_not_called()
+
+
 def test_audio_input_gain_and_capture_volume():
     from assistive.audio_input_manager import AudioInputStreamWrapper, AudioInputManager
     wrapper = AudioInputStreamWrapper(device_idx=None, native_sr=16000, native_ch=1)

@@ -17,6 +17,7 @@ import {
   AlertTriangle,
   RefreshCw,
 } from "lucide-react";
+import { bridgeFetch } from "../lib/bridgeApi";
 
 interface VaultRecordMeta {
   key: string;
@@ -69,7 +70,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
   const fetchStatus = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch(`${getHttpBase()}/api/vault/status`);
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/status`);
       const data = await res.json();
       if (data.status === "ok") {
         setIsSetup(data.is_setup);
@@ -92,7 +93,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
 
   const fetchRecords = async () => {
     try {
-      const res = await fetch(`${getHttpBase()}/api/vault/records`);
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/records`);
       if (res.ok) {
         const data = await res.json();
         setRecords(data.records || []);
@@ -125,7 +126,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
 
     setIsLoading(true);
     try {
-      const res = await fetch(`${getHttpBase()}/api/vault/setup`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/setup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ master_password: setupMasterPw }),
@@ -156,7 +157,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
 
     setIsLoading(true);
     try {
-      const res = await fetch(`${getHttpBase()}/api/vault/unlock`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/unlock`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ master_password: unlockMasterPw }),
@@ -180,7 +181,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
   const handleLockVault = async () => {
     setIsLoading(true);
     try {
-      const res = await fetch(`${getHttpBase()}/api/vault/lock`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/lock`, {
         method: "POST",
       });
       if (res.ok) {
@@ -204,7 +205,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
 
     setIsLoading(true);
     try {
-      const res = await fetch(`${getHttpBase()}/api/vault/record`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/record`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -245,7 +246,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
     }
 
     try {
-      const res = await fetch(`${getHttpBase()}/api/vault/record/reveal`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/record/reveal`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key }),
@@ -267,7 +268,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
     let secret = revealedPasswords[key];
     if (!secret) {
       try {
-        const res = await fetch(`${getHttpBase()}/api/vault/record/reveal`, {
+        const res = await bridgeFetch(`${getHttpBase()}/api/vault/record/reveal`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ key }),
@@ -302,7 +303,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
 
     setIsLoading(true);
     try {
-      const res = await fetch(`${getHttpBase()}/api/vault/record/delete`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/record/delete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key }),

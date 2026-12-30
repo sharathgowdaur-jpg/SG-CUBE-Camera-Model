@@ -49,7 +49,10 @@ class TestVaultAcceptance(unittest.TestCase):
 
         self.server = BridgeServer(dist_dir=os.path.join(PROJECT_ROOT, "frontend", "dist"))
         self.app = self.server.build_starlette_app()
-        self.client = TestClient(self.app)
+        self.client = TestClient(self.app, base_url="http://127.0.0.1:8000")
+        self.client.headers.update({"Origin": "http://127.0.0.1:8000"})
+        token = self.client.get("/api/bridge-token").json()["token"]
+        self.client.headers.update({"Authorization": f"Bearer {token}"})
         self.router = CommandRouter()
 
     def tearDown(self):

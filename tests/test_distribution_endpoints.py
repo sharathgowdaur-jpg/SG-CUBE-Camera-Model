@@ -9,20 +9,44 @@ import shutil
 from bridge_server import BridgeServer
 
 print("=== STARTING BRIDGE SERVER TEST ===")
+old_user_data = os.environ.get("SGCUBE_USER_DATA")
+test_user_data = tempfile.mkdtemp(prefix="sgcube_distribution_test_")
+os.environ["SGCUBE_USER_DATA"] = test_user_data
 bs = BridgeServer(dist_dir=os.path.join(os.path.abspath('.'), 'frontend', 'dist'))
 bs.start(host='127.0.0.1', port=8008)
 time.sleep(1.0)
 
 base_url = 'http://127.0.0.1:8008'
 
+token_req = urllib.request.Request(
+    f'{base_url}/api/bridge-token',
+    headers={'Origin': base_url},
+)
+with urllib.request.urlopen(token_req) as resp:
+    bridge_token = json.loads(resp.read().decode('utf-8'))['token']
+
 def get(path):
-    req = urllib.request.Request(f'{base_url}{path}')
+    req = urllib.request.Request(
+        f'{base_url}{path}',
+        headers={
+            'Origin': base_url,
+            'Authorization': f'Bearer {bridge_token}',
+        },
+    )
     with urllib.request.urlopen(req) as resp:
         return json.loads(resp.read().decode('utf-8'))
 
 def post(path, body):
     data = json.dumps(body).encode('utf-8')
-    req = urllib.request.Request(f'{base_url}{path}', data=data, headers={'Content-Type': 'application/json'})
+    req = urllib.request.Request(
+        f'{base_url}{path}',
+        data=data,
+        headers={
+            'Content-Type': 'application/json',
+            'Origin': base_url,
+            'Authorization': f'Bearer {bridge_token}',
+        },
+    )
     with urllib.request.urlopen(req) as resp:
         return json.loads(resp.read().decode('utf-8'))
 
@@ -70,4 +94,9 @@ try:
 
 finally:
     bs.stop()
+    if old_user_data is not None:
+        os.environ["SGCUBE_USER_DATA"] = old_user_data
+    else:
+        os.environ.pop("SGCUBE_USER_DATA", None)
+    shutil.rmtree(test_user_data, ignore_errors=True)
     print('=== BRIDGE SERVER TEST COMPLETE ===')

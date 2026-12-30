@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { X, Users, RefreshCw, Trash2, UserCheck, Shield } from "lucide-react";
 import type { PersonProfile } from "@/types";
+import { bridgeFetch } from "../lib/bridgeApi";
 
 interface PeopleModalProps {
   isOpen: boolean;
@@ -16,7 +17,7 @@ export const PeopleModal: React.FC<PeopleModalProps> = ({ isOpen, onClose, getHt
   const loadPeople = async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${getHttpBase()}/api/people`);
+      const res = await bridgeFetch(`${getHttpBase()}/api/people`);
       if (res.ok) {
         const json = await res.json();
         setPeople(json.people || []);
@@ -31,7 +32,7 @@ export const PeopleModal: React.FC<PeopleModalProps> = ({ isOpen, onClose, getHt
   const deletePerson = async (id: string, name: string) => {
     if (!confirm(`Are you sure you want SG CUBE to forget "${name}"?`)) return;
     try {
-      const res = await fetch(`${getHttpBase()}/api/people/delete`, {
+      const res = await bridgeFetch(`${getHttpBase()}/api/people/delete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, name }),

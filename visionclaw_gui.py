@@ -23346,21 +23346,21 @@ def _cleanup_stale_instance_on_port(port: int):
 
     Identifies the process owning the port and terminates only if it is an SG CUBE / Python process.
 
-
-
     """
 
-
+    if type(port) is not int or not 1 <= port <= 65535:
+        return
 
     try:
 
 
+        import psutil
 
-        cmd = 'netstat -ano -p tcp'
+        cmd = ["netstat", "-ano", "-p", "tcp"]
 
 
 
-        output = subprocess.check_output(cmd, shell=True, text=True, stderr=subprocess.DEVNULL)
+        output = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
 
 
 
@@ -23376,35 +23376,18 @@ def _cleanup_stale_instance_on_port(port: int):
 
 
 
-            if f":{port}" in line and "LISTENING" in line.upper():
+            parts = line.split()
+            if (
+                len(parts) >= 5
+                and parts[1].rsplit(":", 1)[-1] == str(port)
+                and "LISTENING" in line.upper()
+            ):
 
-
-
-                parts = line.split()
-
-
-
-                if len(parts) >= 5:
-
-
-
-                    try:
-
-
-
-                        target_pid = int(parts[-1])
-
-
-
-                        break
-
-
-
-                    except ValueError:
-
-
-
-                        pass
+                try:
+                    target_pid = int(parts[-1])
+                    break
+                except ValueError:
+                    continue
 
 
 
@@ -23416,39 +23399,35 @@ def _cleanup_stale_instance_on_port(port: int):
 
 
 
-            chk_cmd = f'tasklist /FI "PID eq {target_pid}" /FO CSV /NH'
+            process = psutil.Process(target_pid)
+            process_name = process.name().casefold()
+            expected_scripts = {
+                os.path.normcase(os.path.abspath(os.path.join(os.path.dirname(__file__), name)))
+                for name in ("visionclaw_gui.py", "bridge_server.py")
+            }
+            is_sgcube_process = (
+                process_name in {"python.exe", "pythonw.exe"}
+                and any(
+                    os.path.normcase(os.path.abspath(argument.strip('"'))) in expected_scripts
+                    for argument in process.cmdline()[1:]
+                )
+            )
 
-
-
-            proc_info = subprocess.check_output(chk_cmd, shell=True, text=True, stderr=subprocess.DEVNULL)
-
-
-
-            proc_lower = proc_info.lower()
-
-
-
-            if "python" in proc_lower or "visionclaw" in proc_lower or "sg" in proc_lower:
-
-
+            if is_sgcube_process:
 
                 print(f"[SINGLE-INSTANCE] Terminating unresponsive zombie SG CUBE process (PID {target_pid})...")
 
-
-
-                subprocess.call(f'taskkill /F /PID {target_pid}', shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-
+                process.terminate()
+                try:
+                    process.wait(timeout=2.0)
+                except psutil.TimeoutExpired:
+                    process.kill()
                 time.sleep(0.3)
 
 
 
-    except Exception as e:
-
-
-
-        print(f"[SINGLE-INSTANCE] Stale process recovery notice: {e}")
+    except Exception:
+        print("[SINGLE-INSTANCE] Stale process recovery failed.")
 
 
 

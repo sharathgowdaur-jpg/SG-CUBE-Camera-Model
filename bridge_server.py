@@ -11,6 +11,8 @@ import time
 import json
 import asyncio
 import threading
+import secrets
+import ipaddress
 from typing import Optional, Set, Dict, Any, List
 from datetime import datetime
 import platform
@@ -22,7 +24,44 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route, WebSocketRoute, Mount
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
+from starlette.middleware.base import BaseHTTPMiddleware
 import uvicorn
+
+
+class BridgeSecurityMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app, bridge_server):
+        super().__init__(app)
+        self.bridge_server = bridge_server
+
+    async def dispatch(self, request, call_next):
+        path = request.url.path
+        is_api = path.startswith("/api/")
+        origin = request.headers.get("origin", "")
+        if request.method == "OPTIONS" and is_api:
+            if not self.bridge_server._is_allowed_browser_request(request.headers):
+                return JSONResponse({"detail": "Forbidden"}, status_code=403)
+            response = Response(status_code=204)
+        else:
+            if is_api and path != "/api/health":
+                if not self.bridge_server._is_allowed_browser_request(request.headers):
+                    return JSONResponse({"detail": "Forbidden"}, status_code=403)
+                if path != "/api/bridge-token":
+                    authorization = request.headers.get("authorization", "")
+                    scheme, _, token = authorization.partition(" ")
+                    if scheme.lower() != "bearer" or not self.bridge_server._is_valid_bridge_token(token):
+                        return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+
+            response = await call_next(request)
+        if is_api:
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            if origin in self.bridge_server._allowed_origins:
+                response.headers["Access-Control-Allow-Origin"] = origin
+                response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+                response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+                response.headers["Access-Control-Max-Age"] = "600"
+                response.headers["Vary"] = "Origin"
+        return response
 
 
 class BridgeServer:
@@ -43,6 +82,107 @@ class BridgeServer:
         self._last_history_fetch = 0.0
         self._cached_memories_items = []
         self._last_memory_fetch = 0.0
+        self._bridge_token_lock = threading.Lock()
+        self._bridge_token = secrets.token_urlsafe(32)
+        self._bridge_token_expires_at = time.monotonic() + 12 * 60 * 60
+        self._configured_origins = set()
+        self._allowed_origins = {
+            "http://127.0.0.1:8000",
+            "http://localhost:8000",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+        }
+        self._allowed_hosts = {"127.0.0.1:8000", "localhost:8000"}
+        self._websocket_tokens: Dict[WebSocket, str] = {}
+        self._load_configured_origins()
+
+    def _load_configured_origins(self):
+        """Adds explicitly configured loopback browser origins; wildcards are rejected."""
+        from urllib.parse import urlsplit
+
+        for configured in os.environ.get("SGCUBE_BRIDGE_ALLOWED_ORIGINS", "").split(","):
+            origin = configured.strip()
+            if not origin:
+                continue
+            parsed = urlsplit(origin)
+            host = (parsed.hostname or "").lower()
+            try:
+                is_loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_loopback = False
+            if (
+                parsed.scheme != "http"
+                or not parsed.netloc
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+                or parsed.username
+                or parsed.password
+                or not is_loopback
+                or origin != f"{parsed.scheme}://{parsed.netloc}"
+            ):
+                raise ValueError("SGCUBE_BRIDGE_ALLOWED_ORIGINS must contain exact loopback HTTP origins.")
+            self._configured_origins.add(origin)
+            self._allowed_origins.add(origin)
+
+    @staticmethod
+    def _host_header(host: str, port: int) -> str:
+        normalized_host = host.strip("[]").lower()
+        if ":" in normalized_host:
+            normalized_host = f"[{normalized_host}]"
+        return f"{normalized_host}:{port}"
+
+    def _configure_loopback_endpoint(self, host: str, port: int):
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("The bridge port must be between 1 and 65535.")
+        normalized_host = host.strip("[]").lower()
+        try:
+            is_loopback = normalized_host == "localhost" or ipaddress.ip_address(normalized_host).is_loopback
+        except ValueError:
+            is_loopback = False
+        if not is_loopback:
+            raise ValueError("The bridge may only bind to a loopback address.")
+
+        self._allowed_origins = {
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            *self._configured_origins,
+        }
+        self._allowed_hosts = {
+            self._host_header(host, port),
+            self._host_header("127.0.0.1", port),
+            self._host_header("localhost", port),
+        }
+        self._allowed_origins.update({
+            f"http://{self._host_header(host, port)}",
+            f"http://{self._host_header('127.0.0.1', port)}",
+            f"http://{self._host_header('localhost', port)}",
+        })
+
+    def _is_allowed_browser_request(self, headers) -> bool:
+        origin = headers.get("origin")
+        host = headers.get("host", "").lower()
+        return bool(origin and origin in self._allowed_origins and host in self._allowed_hosts)
+
+    def _get_bridge_token(self) -> Dict[str, Any]:
+        with self._bridge_token_lock:
+            now = time.monotonic()
+            if self._bridge_token_expires_at - now <= 60:
+                self._bridge_token = secrets.token_urlsafe(32)
+                self._bridge_token_expires_at = now + 12 * 60 * 60
+            return {
+                "token": self._bridge_token,
+                "expires_in": int(self._bridge_token_expires_at - now),
+            }
+
+    def _is_valid_bridge_token(self, token: Optional[str]) -> bool:
+        if not isinstance(token, str) or not token or not token.isascii():
+            return False
+        with self._bridge_token_lock:
+            return (
+                time.monotonic() < self._bridge_token_expires_at
+                and secrets.compare_digest(token, self._bridge_token)
+            )
 
     def _get_store(self):
         if self.app_instance and hasattr(self.app_instance, "engine") and getattr(self.app_instance.engine, "store", None):
@@ -423,11 +563,21 @@ class BridgeServer:
     async def _broadcast_async(self, message_str: str):
         dead_clients = set()
         for ws in list(self.connected_clients):
+            token = self._websocket_tokens.get(ws)
+            if not self._is_valid_bridge_token(token):
+                dead_clients.add(ws)
+                try:
+                    await ws.close(code=4401)
+                except Exception:
+                    pass
+                continue
             try:
                 await ws.send_text(message_str)
             except Exception:
                 dead_clients.add(ws)
         self.connected_clients.difference_update(dead_clients)
+        for ws in dead_clients:
+            self._websocket_tokens.pop(ws, None)
 
     def handle_backend_event(self, msg_type: str, payload: Any):
         """Called whenever SGCubeApp processes a GUI queue event."""
@@ -725,7 +875,6 @@ class BridgeServer:
         """Dispatches action to SGCubeApp authoritative methods or standalone store/diagnostics."""
         app = self.app_instance
         payload = payload or {}
-        print(f"[BRIDGE-ACTION] Executing '{action}' with payload: {payload}")
 
         # Actions that can run standalone (setup, API key management, settings, diagnostics)
         if action in ("RUN_DIAGNOSTICS", "OPEN_DIAGNOSTICS"):
@@ -986,8 +1135,17 @@ class BridgeServer:
             try:
                 body = await request.json()
             except Exception:
-                body = {}
-            action = body.get("action", "")
+                return JSONResponse({"status": "error", "message": "Invalid JSON request."}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"status": "error", "message": "Action request must be a JSON object."}, status_code=400)
+            action = body.get("action")
+            if (
+                not isinstance(action, str)
+                or not action
+                or len(action) > 64
+                or any(ord(char) < 32 for char in action)
+            ):
+                return JSONResponse({"status": "error", "message": "Invalid action."}, status_code=400)
             res = self.execute_action(action, body)
             return JSONResponse(res)
 
@@ -1218,6 +1376,11 @@ class BridgeServer:
             if not master_pw or len(master_pw) < 6:
                 return JSONResponse({"status": "error", "message": "Master password must be at least 6 characters."}, status_code=400)
             vault = get_vault_controller()
+            if vault.is_setup():
+                return JSONResponse(
+                    {"status": "error", "message": "Vault is already initialized."},
+                    status_code=409,
+                )
             ok = vault.setup_vault(master_pw)
             if ok:
                 try:
@@ -1396,10 +1559,32 @@ class BridgeServer:
             return Response(content=b"", status_code=204)
 
         async def ws_endpoint(websocket: WebSocket):
+            if not self._is_allowed_browser_request(websocket.headers):
+                await websocket.close(code=4403)
+                return
+
             await websocket.accept()
-            self.connected_clients.add(websocket)
+            token = None
             try:
-                # Send immediate initial state
+                try:
+                    auth_text = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+                    auth_message = json.loads(auth_text)
+                except (asyncio.TimeoutError, json.JSONDecodeError, WebSocketDisconnect):
+                    await websocket.close(code=4401)
+                    return
+
+                if (
+                    not isinstance(auth_message, dict)
+                    or auth_message.get("type") != "AUTH"
+                    or not isinstance(auth_message.get("token"), str)
+                    or not self._is_valid_bridge_token(auth_message["token"])
+                ):
+                    await websocket.close(code=4401)
+                    return
+
+                token = auth_message["token"]
+                self.connected_clients.add(websocket)
+                self._websocket_tokens[websocket] = token
                 initial_status = self.get_system_telemetry()
                 await websocket.send_json({
                     "type": "STATE_UPDATE",
@@ -1408,30 +1593,48 @@ class BridgeServer:
 
                 while True:
                     text = await websocket.receive_text()
+                    if not self._is_valid_bridge_token(token):
+                        await websocket.close(code=4401)
+                        return
+                    if len(text) > 65536:
+                        await websocket.close(code=4400)
+                        return
                     try:
                         msg = json.loads(text)
-                        action = msg.get("action")
-                        if action:
-                            res = self.execute_action(action, msg)
-                            # Echo updated state
-                            updated = self.get_system_telemetry()
-                            await websocket.send_json({
-                                "type": "STATE_UPDATE",
-                                **updated,
-                                "action_result": res,
-                            })
-                    except Exception as e:
-                        print(f"[BRIDGE-WS-ERR] Parse error: {e}")
+                    except json.JSONDecodeError:
+                        await websocket.close(code=4400)
+                        return
+                    if (
+                        not isinstance(msg, dict)
+                        or not isinstance(msg.get("action"), str)
+                        or not msg["action"]
+                        or len(msg["action"]) > 64
+                        or any(ord(char) < 32 for char in msg["action"])
+                    ):
+                        await websocket.close(code=4400)
+                        return
+                    res = self.execute_action(msg["action"], msg)
+                    updated = self.get_system_telemetry()
+                    await websocket.send_json({
+                        "type": "STATE_UPDATE",
+                        **updated,
+                        "action_result": res,
+                    })
             except WebSocketDisconnect:
                 pass
             finally:
                 self.connected_clients.discard(websocket)
+                self._websocket_tokens.pop(websocket, None)
 
         async def get_health(request):
             return JSONResponse({"status": "ok", "app": "SG-CUBE", "bridge": True})
 
+        async def get_bridge_token(request):
+            return JSONResponse(self._get_bridge_token(), headers={"Cache-Control": "no-store"})
+
         routes = [
             Route("/api/health", get_health, methods=["GET"]),
+            Route("/api/bridge-token", get_bridge_token, methods=["GET"]),
             Route("/api/status", get_status, methods=["GET"]),
             Route("/api/action", post_action, methods=["POST"]),
             Route("/api/history", get_history, methods=["GET"]),
@@ -1468,9 +1671,13 @@ class BridgeServer:
         if os.path.exists(self.dist_dir):
             routes.append(Mount("/", StaticFiles(directory=self.dist_dir, html=True), name="static"))
         else:
-            print(f"[BRIDGE-WARN] Frontend dist directory not found at: {self.dist_dir}")
+            print("[BRIDGE-WARN] Frontend distribution directory is unavailable.")
 
-        return Starlette(routes=routes)
+        starlette_app = Starlette(routes=routes)
+
+        starlette_app.add_middleware(BridgeSecurityMiddleware, bridge_server=self)
+
+        return starlette_app
 
     def _check_and_resolve_port_conflict(self, host: str, port: int) -> bool:
         """
@@ -1530,6 +1737,13 @@ class BridgeServer:
 
     def start(self, host: str = "127.0.0.1", port: int = 8000) -> bool:
         """Starts the Starlette / Uvicorn server in a dedicated background daemon thread."""
+        try:
+            self._configure_loopback_endpoint(host, port)
+        except ValueError:
+            print("[BRIDGE-ERROR] Bridge refused a non-loopback bind address.")
+            self.is_running = False
+            return False
+
         if not self._check_and_resolve_port_conflict(host, port):
             print(f"[BRIDGE-ERROR] Cannot bind to http://{host}:{port}: port is in use by another application.")
             self.is_running = False

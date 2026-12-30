@@ -5,10 +5,12 @@ import base64
 import shutil
 import unittest
 import tempfile
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from assistive.api_key_manager import APIKeyManager
+from assistive import api_key_manager
 
 class TestAPIKeyManager(unittest.TestCase):
     def setUp(self):
@@ -31,6 +33,8 @@ class TestAPIKeyManager(unittest.TestCase):
                 os.environ["GEMINI_API_KEY"] = old_env
 
     def test_save_and_load_api_key(self):
+        if not api_key_manager._dpapi_available():
+            self.skipTest("Secure DPAPI storage is unavailable")
         test_key = "AIzaSyDummyTestKeyForUnitTesting12345"
         self.assertTrue(self.mgr.save_api_key(test_key))
 
@@ -39,6 +43,8 @@ class TestAPIKeyManager(unittest.TestCase):
         self.assertEqual(self.mgr.get_masked_key(), "••••••••••••2345")
 
     def test_remove_api_key(self):
+        if not api_key_manager._dpapi_available():
+            self.skipTest("Secure DPAPI storage is unavailable")
         test_key = "AIzaSyDummyTestKeyForUnitTesting67890"
         self.mgr.save_api_key(test_key)
         self.assertEqual(self.mgr.load_api_key(), test_key)
@@ -47,6 +53,8 @@ class TestAPIKeyManager(unittest.TestCase):
         self.assertEqual(self.mgr.get_masked_key(), "Not Configured")
 
     def test_stored_file_never_contains_the_plaintext_key(self):
+        if not api_key_manager._dpapi_available():
+            self.skipTest("Secure DPAPI storage is unavailable")
         test_key = "AIzaSyDummyTestKeyForUnitTesting12345"
         self.mgr.save_api_key(test_key)
         with open(self.mgr.cred_file, "r", encoding="utf-8") as f:
@@ -95,6 +103,29 @@ class TestAPIKeyManager(unittest.TestCase):
             # form does not survive the next launch.
             with open(mgr.cred_file, "r", encoding="utf-8") as f:
                 self.assertTrue(json.load(f)["keys"]["1"].startswith("dpapi:"))
+
+    def test_unavailable_dpapi_never_writes_base64_credentials(self):
+        key = "AIzaSyMustNeverBeBase64Encoded12345"
+        previous_key = self.mgr.keys[1]
+        with patch("assistive.api_key_manager._dpapi_available", return_value=False):
+            self.assertFalse(self.mgr.set_key(1, key))
+        self.assertEqual(self.mgr.keys[1], previous_key)
+        self.assertFalse(os.path.exists(self.mgr.cred_file))
+
+    def test_failed_atomic_save_preserves_previous_credentials(self):
+        if not api_key_manager._dpapi_available():
+            self.skipTest("Secure DPAPI storage is unavailable")
+        self.mgr.keys = {1: "AIzaSyOldSecureTestKey123456789", 2: "", 3: ""}
+        self.assertTrue(self.mgr.save_all_credentials())
+        with open(self.mgr.cred_file, "rb") as f:
+            original = f.read()
+
+        with patch("assistive.api_key_manager.os.replace", side_effect=OSError("test failure")):
+            self.assertFalse(self.mgr.set_key(1, "AIzaSyNewSecureTestKey123456789"))
+
+        self.assertEqual(self.mgr.keys[1], "AIzaSyOldSecureTestKey123456789")
+        with open(self.mgr.cred_file, "rb") as f:
+            self.assertEqual(f.read(), original)
 
     def test_validation_invalid_format(self):
         ok, msg = self.mgr.test_connection("short")

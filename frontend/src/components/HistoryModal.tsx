@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { X, Clock, RefreshCw, MessageSquare, Bot, User } from "lucide-react";
 import type { HistoryItem } from "@/types";
+import { bridgeFetch } from "../lib/bridgeApi";
 
 interface HistoryModalProps {
   isOpen: boolean;
@@ -15,7 +16,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({ isOpen, onClose, get
   const fetchHistory = async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${getHttpBase()}/api/history`);
+      const res = await bridgeFetch(`${getHttpBase()}/api/history`);
       if (res.ok) {
         const json = await res.json();
         setSessions(json.sessions || []);

@@ -10,6 +10,7 @@ import urllib.request
 def test_clean_user_simulation():
     print("=== TESTING CLEAN NEW USER SIMULATION & ISOLATION ===")
     clean_dir = tempfile.mkdtemp(prefix="sgcube_clean_user_")
+    old_user_data = os.environ.get("SGCUBE_USER_DATA")
     old_key = os.environ.pop("GEMINI_API_KEY", None)
 
     try:
@@ -39,14 +40,35 @@ def test_clean_user_simulation():
         time.sleep(1.0)
         base_url = 'http://127.0.0.1:8009'
 
+        token_req = urllib.request.Request(
+            f'{base_url}/api/bridge-token',
+            headers={'Origin': base_url},
+        )
+        with urllib.request.urlopen(token_req) as resp:
+            bridge_token = json.loads(resp.read().decode('utf-8'))['token']
+
         def get(path):
-            req = urllib.request.Request(f'{base_url}{path}')
+            req = urllib.request.Request(
+                f'{base_url}{path}',
+                headers={
+                    'Origin': base_url,
+                    'Authorization': f'Bearer {bridge_token}',
+                },
+            )
             with urllib.request.urlopen(req) as resp:
                 return json.loads(resp.read().decode('utf-8'))
 
         def post(path, body):
             data = json.dumps(body).encode('utf-8')
-            req = urllib.request.Request(f'{base_url}{path}', data=data, headers={'Content-Type': 'application/json'})
+            req = urllib.request.Request(
+                f'{base_url}{path}',
+                data=data,
+                headers={
+                    'Content-Type': 'application/json',
+                    'Origin': base_url,
+                    'Authorization': f'Bearer {bridge_token}',
+                },
+            )
             with urllib.request.urlopen(req) as resp:
                 return json.loads(resp.read().decode('utf-8'))
 
@@ -81,6 +103,12 @@ def test_clean_user_simulation():
         bs2 = BridgeServer(dist_dir=os.path.join(os.path.abspath('.'), 'frontend', 'dist'))
         bs2.start(host='127.0.0.1', port=8009)
         time.sleep(1.0)
+        token_req = urllib.request.Request(
+            f'{base_url}/api/bridge-token',
+            headers={'Origin': base_url},
+        )
+        with urllib.request.urlopen(token_req) as resp:
+            bridge_token = json.loads(resp.read().decode('utf-8'))['token']
 
         st_reboot = get('/api/status')
         assert st_reboot.get('first_run_completed') is True, "Bridge status must report first_run_completed=True after reboot"
@@ -91,8 +119,10 @@ def test_clean_user_simulation():
         print("\n=== CLEAN USER SIMULATION PASSED COMPLETELY! ===")
 
     finally:
-        if "SGCUBE_USER_DATA" in os.environ:
-            del os.environ["SGCUBE_USER_DATA"]
+        if old_user_data is not None:
+            os.environ["SGCUBE_USER_DATA"] = old_user_data
+        else:
+            os.environ.pop("SGCUBE_USER_DATA", None)
         if old_key is not None:
             os.environ["GEMINI_API_KEY"] = old_key
         shutil.rmtree(clean_dir, ignore_errors=True)
