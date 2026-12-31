@@ -320,6 +320,19 @@ export function useBackend() {
     fetchStatus();
 
     let unmounted = false;
+    let reconnectAttempt = 0;
+    let activeWs: WebSocket | null = null;
+
+    const scheduleReconnect = () => {
+      if (unmounted || reconnectTimeoutRef.current !== null) return;
+      const baseMs = Math.min(15000, 1000 * Math.pow(2, reconnectAttempt));
+      const jitterMs = Math.floor(Math.random() * 500);
+      reconnectAttempt = Math.min(reconnectAttempt + 1, 6);
+      reconnectTimeoutRef.current = window.setTimeout(() => {
+        reconnectTimeoutRef.current = null;
+        connectWs();
+      }, baseMs + jitterMs);
+    };
 
     async function connectWs() {
       if (unmounted) return;
@@ -328,15 +341,20 @@ export function useBackend() {
         if (unmounted) return;
         const url = getWsUrl();
         const ws = new WebSocket(url);
+        activeWs = ws;
         wsRef.current = ws;
 
         ws.onopen = () => {
-          if (unmounted) return;
+          if (unmounted || activeWs !== ws) {
+            ws.close();
+            return;
+          }
+          reconnectAttempt = 0;
           ws.send(JSON.stringify({ type: "AUTH", token }));
         };
 
         ws.onmessage = (event) => {
-          if (unmounted) return;
+          if (unmounted || activeWs !== ws) return;
           try {
             const msg = JSON.parse(event.data);
             if (msg.type === "STATE_UPDATE" || msg.type === "STATUS") {
@@ -372,17 +390,19 @@ export function useBackend() {
         };
 
         ws.onclose = () => {
-          if (unmounted) return;
+          if (unmounted || activeWs !== ws) return;
           setIsConnected(false);
-          reconnectTimeoutRef.current = window.setTimeout(connectWs, 2000);
+          scheduleReconnect();
         };
 
         ws.onerror = () => {
-          ws.close();
+          if (activeWs === ws) {
+            ws.close();
+          }
         };
       } catch {
         if (!unmounted) {
-          reconnectTimeoutRef.current = window.setTimeout(connectWs, 3000);
+          scheduleReconnect();
         }
       }
     }
@@ -402,8 +422,12 @@ export function useBackend() {
 
     return () => {
       unmounted = true;
+      activeWs = null;
       if (wsRef.current) wsRef.current.close();
-      if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
+      if (reconnectTimeoutRef.current !== null) {
+        clearTimeout(reconnectTimeoutRef.current);
+        reconnectTimeoutRef.current = null;
+      }
       clearInterval(interval);
     };
   }, [fetchStatus, getHttpBase, getWsUrl]);

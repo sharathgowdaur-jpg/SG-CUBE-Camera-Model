@@ -145,7 +145,7 @@ class AudioOutputManager:
         self._watchdog_thread.start()
 
         # Dedicated Non-Blocking SAPI TTS Pipeline (SG CUBE Fix 4)
-        self._tts_queue: queue.Queue = queue.Queue()
+        self._tts_queue: queue.Queue = queue.Queue(maxsize=16)
         self._tts_stop_event: threading.Event = threading.Event()
         self._active_sapi_voice = None
         self._tts_thread = threading.Thread(target=self._tts_worker_loop, daemon=True, name="AudioOutputManager-TTS")
@@ -820,6 +820,12 @@ class AudioOutputManager:
     def close(self):
         """ Clean teardown on application shutdown """
         self._running = False
+        self._tts_stop_event.set()
+        if hasattr(self, "_tts_queue") and self._tts_queue is not None:
+            try:
+                self._tts_queue.put_nowait(None)
+            except queue.Full:
+                pass
         with self._lock:
             self._close_stream()
             if self._enumerator and self._notification_client:
@@ -827,6 +833,12 @@ class AudioOutputManager:
                     self._enumerator.UnregisterEndpointNotificationCallback(self._notification_client)
                 except Exception:
                     pass
+        t_tts = getattr(self, "_tts_thread", None)
+        if t_tts and t_tts.is_alive() and t_tts is not threading.current_thread():
+            t_tts.join(timeout=1.5)
+        t_wd = getattr(self, "_watchdog_thread", None)
+        if t_wd and t_wd.is_alive() and t_wd is not threading.current_thread():
+            t_wd.join(timeout=2.0)
 
 
 def get_audio_output_manager() -> AudioOutputManager:
