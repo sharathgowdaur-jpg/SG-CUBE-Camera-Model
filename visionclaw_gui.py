@@ -48,6 +48,9 @@ import numpy as np
 
 from PIL import Image, ImageTk, ImageDraw, ImageFilter
 
+# Defensive limit against decompression bombs / oversized untrusted images
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
 
 
 import sounddevice as sd
@@ -16286,32 +16289,27 @@ class SGCubeApp:
                 return True
             return False
 
-        log_text = user_text
-        print(f"[VOICE] user_speech_turn_finalized: '{log_text.encode('ascii', errors='backslashreplace').decode('ascii')}'")
+        print(f"[VOICE] user_speech_turn_finalized: char_count={len(user_text)}")
 
-        # Diagnostic logging for Notepad voice-command integration
-        print(f"[DIAGNOSTIC:STAGE_1] STT_EXACT_TEXT: '{user_text.encode('ascii', errors='backslashreplace').decode('ascii')}'")
-        normalized_cmd = self.engine.router.normalize_speech_text(user_text)
-        print(f"[DIAGNOSTIC:STAGE_2] NORMALIZED_COMMAND: '{normalized_cmd.encode('ascii', errors='backslashreplace').decode('ascii')}'")
+        # Safe metadata-only diagnostic logging (never logs raw user transcript or text payloads)
         diag_ir = self.engine.router.route_intent(user_text)
         matched_intent = diag_ir.get("intent", "GENERAL")
         matched_target = diag_ir.get("target")
         matched_params = diag_ir.get("params", {})
-        print(f"[DIAGNOSTIC:STAGE_3] ROUTER_BRANCH_MATCHED: intent='{matched_intent}', target='{matched_target}', params={matched_params}")
         is_notepad = (
             matched_intent.startswith("NOTEPAD_")
             or (matched_intent in ("AUTOMATION_OPEN_APP", "APP_CONTROL") and (matched_target == "notepad" or matched_params.get("app_name") == "notepad"))
         )
-        print(f"[DIAGNOSTIC:STAGE_4] IS_NOTEPAD_COMMAND: {is_notepad}")
+        print(f"[DIAGNOSTIC:STAGE_3] ROUTER_BRANCH_MATCHED: intent='{matched_intent}', is_notepad={is_notepad}")
         if matched_intent == "NOTEPAD_WRITE":
-            print(f"[DIAGNOSTIC:STAGE_5] WRITE_EXTRACTED_TEXT: '{matched_params.get('text', '')}'")
+            print(f"[DIAGNOSTIC:STAGE_5] WRITE_TEXT_LEN: {len(str(matched_params.get('text', '')))}")
 
         # Diagnostic logging strictly for Section 2 safe verification
         is_diag_phrase = (user_text.strip().lower() == "set password")
 
         if is_diag_phrase:
-            print(f"[DIAGNOSTIC] TRANSCRIPT_RECEIVED: {user_text}")
-            print(f"[DIAGNOSTIC] ROUTER_CALLED: YES")
+            print("[DIAGNOSTIC] TRANSCRIPT_RECEIVED: [redacted]")
+            print("[DIAGNOSTIC] ROUTER_CALLED: YES")
             diag_route = diag_ir
             print(f"[DIAGNOSTIC] ROUTED_INTENT: {diag_route.get('intent')}")
 
@@ -23709,6 +23707,7 @@ def main():
         else:
             try:
                 from bridge_server import bridge
+                bridge.enable_strict_bootstrap()
                 if not bridge.start(host="127.0.0.1", port=args.port):
                     raise RuntimeError(f"Web Bridge Server failed to bind or verify health on port {args.port}")
 

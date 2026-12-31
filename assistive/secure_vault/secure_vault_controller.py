@@ -11,8 +11,10 @@ existing SG CUBE modules, normal memory, or external cloud services.
 """
 
 import os
+import time
 import hashlib
 import secrets
+import threading
 from enum import Enum
 from typing import Optional, List, Dict, Any, Tuple
 
@@ -52,8 +54,13 @@ class SecureVaultController:
         self._state: ControllerState = ControllerState.LOCKED
         self._detector = SensitiveDataDetector
         self._unlocked_via_security: bool = False
+        self._auth_lock = threading.RLock()
         self._single_use_authorized: bool = False
+        self._single_use_expires_at: float = 0.0
+        self._single_use_ttl_seconds: float = 30.0
         self._per_request_mode: bool = False
+        # Client-bound, operation-scoped, expiring single-use authorization grants
+        self._operation_grants: Dict[str, Dict[str, Any]] = {}
 
         # Windows DPAPI Master Key Manager (persistent random 256-bit VMK)
         if master_key_file:
@@ -65,8 +72,11 @@ class SecureVaultController:
 
     def _on_lock_triggered(self):
         """ Callback executed when the lock manager triggers auto-lock or explicit lock """
-        self._unlocked_via_security = False
-        self._single_use_authorized = False
+        with self._auth_lock:
+            self._unlocked_via_security = False
+            self._single_use_authorized = False
+            self._single_use_expires_at = 0.0
+            self._operation_grants.clear()
         self.storage.lock()
         self.authenticator.lock()
         self._state = ControllerState.LOCKED
@@ -101,39 +111,241 @@ class SecureVaultController:
         """ Returns True if per-request authorization is active """
         return self._per_request_mode
 
-    def authorize_one_operation(self, security_manager: Any = None) -> bool:
+    def authorize_one_operation(self, security_manager: Any = None, ttl_seconds: float = 30.0) -> bool:
         """
-        Grants authorization for exactly ONE protected vault operation.
-        Unlocks storage using the persistent DPAPI Vault Master Key (VMK).
+        Grants authorization for exactly ONE protected vault operation with expiry.
+        Unlocks storage using the persistent DPAPI Vault Master Key (VMK) when synced
+        with SecurityManager.
         """
-        if security_manager is not None:
-            ok = self.sync_with_security_manager(security_manager)
-            if not ok:
+        with self._auth_lock:
+            if security_manager is not None:
+                ok = self.sync_with_security_manager(security_manager)
+                if not ok:
+                    self.consume_authorization()
+                    return False
+            elif not self.is_unlocked():
                 self.consume_authorization()
                 return False
-        elif not self.is_unlocked():
-            self.consume_authorization()
-            return False
 
-        self._single_use_authorized = True
-        return True
+            self._single_use_authorized = True
+            self._single_use_expires_at = time.monotonic() + max(1.0, float(ttl_seconds))
+            return True
 
     def consume_authorization(self):
         """
         Consumes the single-operation authorization and locks the vault storage immediately,
         purging active cryptographic keys from RAM.
         """
-        self._single_use_authorized = False
+        with self._auth_lock:
+            self._single_use_authorized = False
+            self._single_use_expires_at = 0.0
+            self._operation_grants.clear()
         self.lock()
 
     def is_operation_authorized(self) -> bool:
         """
-        Returns True if the vault has active single-operation authorization and is unlocked.
-        If per_request_mode is not enabled, falls back to standard is_unlocked().
+        Returns True if the vault has active, unexpired single-operation authorization
+        and is unlocked. When per_request_mode is enabled, NEVER falls back to global
+        is_unlocked() state.
         """
-        if self._per_request_mode:
-            return bool(self._single_use_authorized and self.is_unlocked())
-        return self.is_unlocked()
+        with self._auth_lock:
+            if self._per_request_mode:
+                if not self._single_use_authorized or time.monotonic() >= self._single_use_expires_at:
+                    self._single_use_authorized = False
+                    self._single_use_expires_at = 0.0
+                    return False
+                return self.is_unlocked()
+            return self.is_unlocked()
+
+    def issue_operation_grant(
+        self,
+        client_id: str,
+        operation: str,
+        ttl_seconds: float = 30.0,
+    ) -> Optional[str]:
+        """
+        Issues a cryptographically random, single-use, expiring, client-bound
+        authorization grant scoped to a specific vault operation.
+        """
+        if not client_id or not isinstance(client_id, str):
+            return None
+        if not operation or not isinstance(operation, str):
+            return None
+        if not self.is_unlocked():
+            return None
+
+        now = time.monotonic()
+        grant_token = secrets.token_urlsafe(32)
+        with self._auth_lock:
+            # Prune expired grants
+            expired = [k for k, g in self._operation_grants.items() if now >= g["expires_at"]]
+            for k in expired:
+                self._operation_grants.pop(k, None)
+
+            self._operation_grants[grant_token] = {
+                "client_id": client_id,
+                "operation": operation.upper(),
+                "expires_at": now + max(1.0, float(ttl_seconds)),
+                "consumed": False,
+            }
+        return grant_token
+
+    def consume_operation_grant(
+        self,
+        token: Optional[str],
+        client_id: str,
+        operation: str,
+    ) -> bool:
+        """
+        Atomically validates and consumes a single-use operation grant.
+        Rejects missing, unknown, expired, replayed, cross-client, or wrong-operation tokens.
+        """
+        if not token or not isinstance(token, str) or not client_id or not operation:
+            return False
+        now = time.monotonic()
+        req_op = operation.upper()
+        with self._auth_lock:
+            grant = self._operation_grants.get(token)
+            if not grant:
+                return False
+            if grant.get("consumed"):
+                self._operation_grants.pop(token, None)
+                return False
+            if now >= grant.get("expires_at", 0.0):
+                self._operation_grants.pop(token, None)
+                return False
+            if not secrets.compare_digest(grant.get("client_id", ""), client_id):
+                return False
+            grant_op = grant.get("operation", "")
+            if grant_op != req_op:
+                return False
+            # Atomically consume and remove so concurrent threads cannot reuse it
+            grant["consumed"] = True
+            self._operation_grants.pop(token, None)
+            if not self.is_unlocked():
+                return False
+            return True
+
+    def change_master_password(self, old_passphrase: str, new_passphrase: str) -> Tuple[bool, str]:
+        """
+        Verifies old passphrase, builds a new Argon2id verifier, safely migrates
+        encryption keys and preserves all AES-GCM encrypted records atomically.
+        Rolls back without data loss if any step fails.
+        """
+        if not self.is_setup():
+            return False, "Vault is not initialized."
+        if not old_passphrase or not new_passphrase or len(new_passphrase.strip()) < 6:
+            return False, "New master password must be at least 6 characters."
+
+        ok, old_key = self.authenticator.verify(old_passphrase)
+        if not ok or not old_key:
+            return False, "Current master password is incorrect."
+
+        try:
+            new_record, new_key = self.authenticator.build_verifier_record(new_passphrase, updated=True)
+        except Exception:
+            return False, "Failed to derive new password verifier."
+
+        # Determine which key currently encrypts vault records (DPAPI VMK vs passphrase-derived key)
+        vmk = self.dpapi_manager.load_vmk() if self.dpapi_manager.has_master_key() else None
+        active_data_key = vmk if (vmk and len(vmk) == 32) else old_key
+
+        # Re-encrypt all records atomically if records are encrypted under old_key (or migrate to new_key)
+        needs_reencrypt = not (vmk and len(vmk) == 32 and vmk != old_key)
+        backup_records: Optional[List[Dict[str, Any]]] = None
+        if needs_reencrypt:
+            ok_re, err_re, backup_records = self._reencrypt_storage_transactionally(active_data_key, new_key)
+            if not ok_re:
+                return False, err_re
+
+            # Persist new DPAPI VMK if DPAPI manager is in use
+            if self.dpapi_manager.has_master_key():
+                if not self.dpapi_manager.save_vmk(new_key):
+                    # Restore DB records under old key to stay consistent
+                    if backup_records is not None:
+                        self._reencrypt_storage_transactionally(new_key, active_data_key)
+                    return False, "Failed to persist updated master key; changes rolled back."
+
+        # Replace verifier only AFTER records and VMK succeeded
+        if not self.authenticator._replace_verifier(new_record):
+            if needs_reencrypt and backup_records is not None:
+                self._reencrypt_storage_transactionally(new_key, active_data_key)
+                if self.dpapi_manager.has_master_key():
+                    self.dpapi_manager.save_vmk(active_data_key)
+            return False, "Failed to update password verifier; changes rolled back."
+
+        # Update in-memory active key state
+        self.authenticator._active_key = new_key
+        self.authenticator._is_authenticated = True
+        self.storage.unlock(new_key if needs_reencrypt else active_data_key)
+        self.lock_manager.unlock()
+        self._state = ControllerState.UNLOCKED
+        return True, "Master password updated and vault migrated successfully."
+
+    def migrate_kdf_if_needed(self, passphrase: str) -> Tuple[bool, str]:
+        """
+        Safely upgrades a legacy PBKDF2 verifier to Argon2id using the verified passphrase,
+        preserving all encrypted records atomically with full rollback on error.
+        """
+        if not self.authenticator.needs_kdf_upgrade():
+            return True, "Vault KDF is already up to date."
+        return self.change_master_password(passphrase, passphrase)
+
+    def _reencrypt_storage_transactionally(
+        self,
+        old_key: bytes,
+        new_key: bytes,
+    ) -> Tuple[bool, str, Optional[List[Dict[str, Any]]]]:
+        """
+        Decrypts all records under old_key and re-encrypts them under new_key inside
+        a single atomic SQLite transaction. Rolls back completely on any failure.
+        """
+        import json
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        if not old_key or len(old_key) != 32 or not new_key or len(new_key) != 32:
+            return False, "Invalid encryption key length.", None
+
+        conn = self.storage._get_connection()
+        decrypted_records: List[Dict[str, Any]] = []
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT record_id, category, lookup_tag, nonce, ciphertext, created_at, updated_at FROM secure_records")
+            rows = cur.fetchall()
+            old_aes = AESGCM(old_key)
+            for rec_id, category, lookup_tag, nonce, ciphertext, created_at, updated_at in rows:
+                aad = f"{lookup_tag}:{category}".encode("utf-8")
+                pt = old_aes.decrypt(nonce, ciphertext, aad)
+                payload = json.loads(pt.decode("utf-8"))
+                decrypted_records.append({
+                    "record_id": rec_id,
+                    "category": category,
+                    "lookup_tag": lookup_tag,
+                    "payload": payload,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                })
+
+            new_aes = AESGCM(new_key)
+            conn.execute("BEGIN IMMEDIATE;")
+            for rec in decrypted_records:
+                new_nonce = secrets.token_bytes(self.storage.NONCE_SIZE_BYTES)
+                aad = f"{rec['lookup_tag']}:{rec['category']}".encode("utf-8")
+                new_ct = new_aes.encrypt(new_nonce, json.dumps(rec["payload"]).encode("utf-8"), aad)
+                conn.execute(
+                    "UPDATE secure_records SET nonce = ?, ciphertext = ?, updated_at = ? WHERE record_id = ?",
+                    (new_nonce, new_ct, time.time(), rec["record_id"]),
+                )
+            conn.commit()
+            return True, "OK", decrypted_records
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return False, "Record re-encryption failed; original vault preserved.", None
+        finally:
+            conn.close()
 
     def setup_vault(self, master_passphrase: str) -> bool:
         """
@@ -190,8 +402,11 @@ class SecureVaultController:
 
     def lock(self):
         """ Immediately locks the vault and purges active keys from memory """
-        self._unlocked_via_security = False
-        self._single_use_authorized = False
+        with self._auth_lock:
+            self._unlocked_via_security = False
+            self._single_use_authorized = False
+            self._single_use_expires_at = 0.0
+            self._operation_grants.clear()
         self.lock_manager.lock()
         self.storage.lock()
         self.authenticator.lock()
