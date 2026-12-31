@@ -25,7 +25,10 @@ import threading
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any, Callable
 
-import sounddevice as sd
+try:
+    import sounddevice as sd
+except Exception:
+    sd = None
 import numpy as np
 
 try:
