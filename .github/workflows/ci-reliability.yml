@@ -24,7 +24,7 @@ jobs:
       - name: Install portable test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest numpy cryptography argon2-cffi starlette httpx psutil sounddevice pillow
+          pip install pytest numpy cryptography argon2-cffi starlette uvicorn httpx psutil sounddevice pillow google-genai SpeechRecognition python-dotenv requests opencv-python-headless pystray
       - name: Verify Python syntax on core modules
         run: |
           python -m py_compile bridge_server.py assistive/audio_input_manager.py assistive/audio_arbiter.py assistive/offline_voice.py assistive/runtime_diagnostics.py assistive/secure_vault/vault_authenticator.py assistive/secure_vault/secure_vault_controller.py
