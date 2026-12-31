@@ -33,7 +33,7 @@ starlette>=1.7.0
 uvicorn>=0.54.0
 # Voice volume control and audio-session routing
 pycaw>=20260927
-comtypes>=1.4.17
+comtypes>=1.5.1
 # Clipboard and screen-reader OCR fallback (pytesseract also needs the Tesseract binary)
 pyperclip>=1.8.2
 pytesseract>=0.3.13
