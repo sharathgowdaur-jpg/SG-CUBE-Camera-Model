@@ -17,7 +17,7 @@ import {
   AlertTriangle,
   RefreshCw,
 } from "lucide-react";
-import { bridgeFetch } from "../lib/bridgeApi";
+import { bridgeFetch, authorizeVaultOperation, type VaultOperation } from "../lib/bridgeApi";
 
 interface VaultRecordMeta {
   key: string;
@@ -67,7 +67,20 @@ export const VaultModal: React.FC<VaultModalProps> = ({
   // Status & Error Messages
   const [statusMsg, setStatusMsg] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
 
-  const fetchStatus = async () => {
+  // Ephemeral in-memory password holder cleared on lock/close so each protected
+  // operation obtains a fresh single-use X-Vault-Auth-Token from the backend.
+  const requestOpGrant = async (operation: VaultOperation): Promise<string | null> => {
+    const pw = window.prompt(`Re-enter your master password to authorize ${operation.replace("_", " ").toLowerCase()}:`);
+    if (!pw) return null;
+    try {
+      return await authorizeVaultOperation(getHttpBase(), pw, operation);
+    } catch (e: any) {
+      setStatusMsg({ type: "error", text: e?.message || "Authorization denied." });
+      return null;
+    }
+  };
+
+  const fetchStatus = async (listToken?: string) => {
     setIsLoading(true);
     try {
       const res = await bridgeFetch(`${getHttpBase()}/api/vault/status`);
@@ -76,9 +89,9 @@ export const VaultModal: React.FC<VaultModalProps> = ({
         setIsSetup(data.is_setup);
         setIsUnlocked(data.is_unlocked);
         setRecordCount(data.record_count || 0);
-        if (data.is_unlocked) {
-          fetchRecords();
-        } else {
+        if (data.is_unlocked && listToken) {
+          fetchRecords(listToken);
+        } else if (!data.is_unlocked) {
           setRecords([]);
           setRevealedPasswords({});
           setVisibleState({});
@@ -91,12 +104,19 @@ export const VaultModal: React.FC<VaultModalProps> = ({
     }
   };
 
-  const fetchRecords = async () => {
+  const fetchRecords = async (grantToken?: string) => {
     try {
-      const res = await bridgeFetch(`${getHttpBase()}/api/vault/records`);
+      const token = grantToken ?? (await requestOpGrant("LIST_RECORDS"));
+      if (!token) return;
+      const res = await bridgeFetch(`${getHttpBase()}/api/vault/records`, {
+        headers: { "X-Vault-Auth-Token": token },
+      });
       if (res.ok) {
         const data = await res.json();
         setRecords(data.records || []);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setStatusMsg({ type: "error", text: err.message || "Authorization required to list records." });
       }
     } catch {
       //
@@ -133,10 +153,12 @@ export const VaultModal: React.FC<VaultModalProps> = ({
       });
       const data = await res.json();
       if (res.ok && data.status === "ok") {
+        const pwUsed = setupMasterPw;
         setStatusMsg({ type: "success", text: "Password Vault successfully created and unlocked!" });
         setSetupMasterPw("");
         setSetupConfirmPw("");
-        await fetchStatus();
+        const listToken = await authorizeVaultOperation(getHttpBase(), pwUsed, "LIST_RECORDS").catch(() => undefined);
+        await fetchStatus(listToken);
       } else {
         setStatusMsg({ type: "error", text: data.message || "Failed to set up vault." });
       }
@@ -164,9 +186,11 @@ export const VaultModal: React.FC<VaultModalProps> = ({
       });
       const data = await res.json();
       if (res.ok && data.status === "ok") {
+        const pwUsed = unlockMasterPw;
         setStatusMsg({ type: "success", text: "Vault unlocked." });
         setUnlockMasterPw("");
-        await fetchStatus();
+        const listToken = await authorizeVaultOperation(getHttpBase(), pwUsed, "LIST_RECORDS").catch(() => undefined);
+        await fetchStatus(listToken);
       } else {
         setStatusMsg({ type: "error", text: data.message || "Invalid master password. Vault remains locked." });
       }
@@ -205,9 +229,14 @@ export const VaultModal: React.FC<VaultModalProps> = ({
 
     setIsLoading(true);
     try {
+      const token = await requestOpGrant("SAVE_RECORD");
+      if (!token) return;
       const res = await bridgeFetch(`${getHttpBase()}/api/vault/record`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Vault-Auth-Token": token,
+        },
         body: JSON.stringify({
           key: newKey.trim(),
           value: newValue,
@@ -246,9 +275,14 @@ export const VaultModal: React.FC<VaultModalProps> = ({
     }
 
     try {
+      const token = await requestOpGrant("REVEAL_RECORD");
+      if (!token) return;
       const res = await bridgeFetch(`${getHttpBase()}/api/vault/record/reveal`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Vault-Auth-Token": token,
+        },
         body: JSON.stringify({ key }),
       });
       const data = await res.json();
@@ -268,9 +302,14 @@ export const VaultModal: React.FC<VaultModalProps> = ({
     let secret = revealedPasswords[key];
     if (!secret) {
       try {
+        const token = await requestOpGrant("REVEAL_RECORD");
+        if (!token) return;
         const res = await bridgeFetch(`${getHttpBase()}/api/vault/record/reveal`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Vault-Auth-Token": token,
+          },
           body: JSON.stringify({ key }),
         });
         const data = await res.json();
@@ -303,9 +342,14 @@ export const VaultModal: React.FC<VaultModalProps> = ({
 
     setIsLoading(true);
     try {
+      const token = await requestOpGrant("DELETE_RECORD");
+      if (!token) return;
       const res = await bridgeFetch(`${getHttpBase()}/api/vault/record/delete`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Vault-Auth-Token": token,
+        },
         body: JSON.stringify({ key }),
       });
       const data = await res.json();

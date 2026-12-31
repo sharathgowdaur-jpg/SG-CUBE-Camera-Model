@@ -19,16 +19,34 @@ from typing import Optional, Tuple, Dict, Any
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 
+try:
+    from argon2.low_level import hash_secret_raw, Type as Argon2Type
+    _ARGON2_AVAILABLE = True
+except Exception:
+    hash_secret_raw = None
+    Argon2Type = None
+    _ARGON2_AVAILABLE = False
+
 
 class VaultAuthenticator:
     """
     Isolated master passphrase authenticator and key derivation manager.
-    Derives 256-bit AES-GCM encryption keys using PBKDF2-HMAC-SHA256 with 100,000 iterations.
+    Uses versioned KDF metadata:
+    - v2.0 (default): Argon2id (64 MiB memory, time_cost=3, parallelism=4, 32-byte key)
+    - v1.0 (legacy read-only compatibility): PBKDF2-HMAC-SHA256 (stored iterations)
     Maintains derived encryption keys strictly in memory during active authentication.
     """
 
-    ITERATIONS = 100_000
+    ITERATIONS = 600_000  # Fallback PBKDF2 floor (legacy v1.0 reads stored iterations)
+    LEGACY_DEFAULT_ITERATIONS = 100_000
     KEY_LENGTH_BYTES = 32  # 256-bit symmetric key
+
+    ARGON2_TIME_COST = 3
+    ARGON2_MEMORY_COST = 65536  # 64 MiB (appropriate for Windows desktop)
+    ARGON2_PARALLELISM = 4
+    KDF_VERSION_CURRENT = "2.0"
+    KDF_NAME_ARGON2ID = "argon2id"
+    KDF_NAME_PBKDF2 = "pbkdf2_hmac_sha256"
 
     def __init__(self, verifier_file: Optional[str] = None):
         if verifier_file is None:
@@ -182,15 +200,120 @@ class VaultAuthenticator:
         """ Returns True if a master passphrase verifier is already configured """
         return self._cached_verifier is not None and "verifier_hash" in self._cached_verifier
 
-    def _derive_key(self, passphrase: str, salt: bytes) -> bytes:
-        """ Derives a 256-bit symmetric encryption key using PBKDF2-HMAC-SHA256 """
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=self.KEY_LENGTH_BYTES,
-            salt=salt,
-            iterations=self.ITERATIONS
+    def get_kdf_metadata(self) -> Dict[str, Any]:
+        """ Returns non-secret KDF metadata for the currently loaded verifier """
+        if not self._cached_verifier:
+            return {"version": None, "kdf": None, "params": {}}
+        return {
+            "version": str(self._cached_verifier.get("version", "1.0")),
+            "kdf": str(self._cached_verifier.get("kdf", self.KDF_NAME_PBKDF2)),
+            "params": dict(self._cached_verifier.get("kdf_params") or (
+                {"iterations": int(self._cached_verifier.get("iterations", self.LEGACY_DEFAULT_ITERATIONS))}
+            )),
+        }
+
+    def needs_kdf_upgrade(self) -> bool:
+        """ Returns True if stored verifier uses a legacy KDF and should be migrated to Argon2id """
+        if not self.is_setup() or not _ARGON2_AVAILABLE:
+            return False
+        kdf_name = str(self._cached_verifier.get("kdf", self.KDF_NAME_PBKDF2)).lower()
+        return kdf_name != self.KDF_NAME_ARGON2ID
+
+    def _current_kdf_spec(self) -> Tuple[str, str, Dict[str, Any]]:
+        """ Returns (version, kdf_name, params_dict) for newly created verifiers """
+        if _ARGON2_AVAILABLE:
+            return (
+                self.KDF_VERSION_CURRENT,
+                self.KDF_NAME_ARGON2ID,
+                {
+                    "time_cost": self.ARGON2_TIME_COST,
+                    "memory_cost": self.ARGON2_MEMORY_COST,
+                    "parallelism": self.ARGON2_PARALLELISM,
+                    "hash_len": self.KEY_LENGTH_BYTES,
+                },
+            )
+        return (
+            "1.1",
+            self.KDF_NAME_PBKDF2,
+            {"iterations": self.ITERATIONS},
         )
-        return kdf.derive(passphrase.encode("utf-8"))
+
+    def _derive_key_with_spec(
+        self,
+        passphrase: str,
+        salt: bytes,
+        kdf_name: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> bytes:
+        """ Derives a 256-bit symmetric key using the specified KDF algorithm and parameters """
+        algo = (kdf_name or self.KDF_NAME_PBKDF2).lower()
+        p = params or {}
+        if algo == self.KDF_NAME_ARGON2ID:
+            if not _ARGON2_AVAILABLE:
+                raise RuntimeError("Argon2id support (argon2-cffi) is required to unlock this vault.")
+            time_cost = max(1, int(p.get("time_cost", self.ARGON2_TIME_COST)))
+            memory_cost = max(8192, int(p.get("memory_cost", self.ARGON2_MEMORY_COST)))
+            parallelism = max(1, int(p.get("parallelism", self.ARGON2_PARALLELISM)))
+            hash_len = int(p.get("hash_len", self.KEY_LENGTH_BYTES))
+            if hash_len != self.KEY_LENGTH_BYTES:
+                raise ValueError("Unsupported derived key length.")
+            return hash_secret_raw(
+                secret=passphrase.encode("utf-8"),
+                salt=salt,
+                time_cost=time_cost,
+                memory_cost=memory_cost,
+                parallelism=parallelism,
+                hash_len=hash_len,
+                type=Argon2Type.ID,
+            )
+        elif algo == self.KDF_NAME_PBKDF2:
+            iterations = max(1000, int(p.get("iterations", self.LEGACY_DEFAULT_ITERATIONS)))
+            kdf = PBKDF2HMAC(
+                algorithm=hashes.SHA256(),
+                length=self.KEY_LENGTH_BYTES,
+                salt=salt,
+                iterations=iterations,
+            )
+            return kdf.derive(passphrase.encode("utf-8"))
+        raise ValueError(f"Unsupported vault KDF algorithm: {algo}")
+
+    def _derive_key(self, passphrase: str, salt: bytes, verifier_record: Optional[Dict[str, Any]] = None) -> bytes:
+        """
+        Derives a 256-bit symmetric encryption key.
+        If verifier_record is supplied, honors its stored algorithm and parameters.
+        Otherwise uses the current default KDF (Argon2id when available).
+        """
+        if verifier_record is not None:
+            kdf_name = str(verifier_record.get("kdf", self.KDF_NAME_PBKDF2))
+            params = verifier_record.get("kdf_params") or {
+                "iterations": int(verifier_record.get("iterations", self.LEGACY_DEFAULT_ITERATIONS))
+            }
+            return self._derive_key_with_spec(passphrase, salt, kdf_name, params)
+        _, kdf_name, params = self._current_kdf_spec()
+        return self._derive_key_with_spec(passphrase, salt, kdf_name, params)
+
+    def build_verifier_record(self, passphrase: str, *, updated: bool = False) -> Tuple[Dict[str, Any], bytes]:
+        """
+        Builds a versioned verifier record and returns (record_dict, derived_key)
+        without modifying disk state. Used for atomic KDF and password migrations.
+        """
+        clean_passphrase = passphrase.strip()
+        version, kdf_name, params = self._current_kdf_spec()
+        salt = secrets.token_bytes(16)
+        derived_key = self._derive_key_with_spec(clean_passphrase, salt, kdf_name, params)
+        verifier_hash = self._compute_verifier_hash(derived_key, salt)
+        ts_field = "updated_at" if updated else "created_at"
+        record: Dict[str, Any] = {
+            "version": version,
+            "kdf": kdf_name,
+            "kdf_params": params,
+            "salt_hex": salt.hex(),
+            "verifier_hash": verifier_hash,
+            ts_field: time.time(),
+        }
+        if kdf_name == self.KDF_NAME_PBKDF2 and "iterations" in params:
+            record["iterations"] = params["iterations"]
+        return record, derived_key
 
     def _compute_verifier_hash(self, derived_key: bytes, salt: bytes) -> str:
         """ Computes a verification tag from the derived key for zero-knowledge auth check """
@@ -199,8 +322,8 @@ class VaultAuthenticator:
 
     def setup(self, passphrase: str) -> Tuple[bool, Optional[bytes]]:
         """
-        Configures initial master passphrase.
-        Returns (success, derived_key).
+        Configures initial master passphrase using current versioned KDF (Argon2id).
+        Returns (success, derived_key). Never overwrites an existing verifier.
         """
         if not passphrase or len(passphrase.strip()) < 4:
             return False, None
@@ -209,19 +332,7 @@ class VaultAuthenticator:
             if self.is_setup() or os.path.exists(self.verifier_file):
                 return False, None
 
-            clean_passphrase = passphrase.strip()
-            salt = secrets.token_bytes(16)
-            derived_key = self._derive_key(clean_passphrase, salt)
-            verifier_hash = self._compute_verifier_hash(derived_key, salt)
-
-            record = {
-                "version": "1.0",
-                "kdf": "pbkdf2_hmac_sha256",
-                "iterations": self.ITERATIONS,
-                "salt_hex": salt.hex(),
-                "verifier_hash": verifier_hash,
-                "created_at": time.time()
-            }
+            record, derived_key = self.build_verifier_record(passphrase, updated=False)
 
             if self._save_verifier(record):
                 self._active_key = derived_key
@@ -260,7 +371,7 @@ class VaultAuthenticator:
             candidates.insert(0, clean_passphrase)
 
         for cand in candidates:
-            candidate_key = self._derive_key(cand, salt)
+            candidate_key = self._derive_key(cand, salt, verifier_record=self._cached_verifier)
             candidate_hash = self._compute_verifier_hash(candidate_key, salt)
             if hmac.compare_digest(expected_hash, candidate_hash):
                 self._active_key = candidate_key
@@ -288,7 +399,7 @@ class VaultAuthenticator:
 
     def change_credential(self, old_passphrase: str, new_passphrase: str) -> Tuple[bool, Optional[bytes]]:
         """
-        Verifies old passphrase and establishes new master passphrase.
+        Verifies old passphrase and establishes new master passphrase with current KDF (Argon2id).
         Returns (success, new_derived_key).
         """
         verified, _ = self.verify(old_passphrase)
@@ -298,18 +409,7 @@ class VaultAuthenticator:
         if not new_passphrase or len(new_passphrase.strip()) < 4:
             return False, None
 
-        new_salt = secrets.token_bytes(16)
-        new_key = self._derive_key(new_passphrase.strip(), new_salt)
-        new_hash = self._compute_verifier_hash(new_key, new_salt)
-
-        record = {
-            "version": "1.0",
-            "kdf": "pbkdf2_hmac_sha256",
-            "iterations": self.ITERATIONS,
-            "salt_hex": new_salt.hex(),
-            "verifier_hash": new_hash,
-            "updated_at": time.time()
-        }
+        record, new_key = self.build_verifier_record(new_passphrase, updated=True)
 
         if self._replace_verifier(record):
             self._active_key = new_key

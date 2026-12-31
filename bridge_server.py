@@ -9,6 +9,7 @@ import sys
 import io
 import time
 import json
+import logging
 import asyncio
 import threading
 import secrets
@@ -17,6 +18,26 @@ from typing import Optional, Set, Dict, Any, List
 from datetime import datetime
 import platform
 import socket
+
+logger = logging.getLogger(__name__)
+
+# Tailored Content-Security-Policy for React + Three.js + WebView2 + local loopback bridge.
+# Avoids wildcards and 'unsafe-eval'.
+_BRIDGE_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "media-src 'self' blob:; "
+    "connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "object-src 'none'"
+)
+_PERMISSIONS_POLICY = "camera=(self), microphone=(self), geolocation=(), payment=(), usb=()"
+_BOOTSTRAP_COOKIE_NAME = "sgcube_bootstrap"
 
 import psutil
 from starlette.applications import Starlette
@@ -54,13 +75,32 @@ class BridgeSecurityMiddleware(BaseHTTPMiddleware):
             response = await call_next(request)
         if is_api:
             response.headers["Cache-Control"] = "no-store"
-            response.headers["X-Content-Type-Options"] = "nosniff"
             if origin in self.bridge_server._allowed_origins:
                 response.headers["Access-Control-Allow-Origin"] = origin
                 response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-                response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+                response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Vault-Auth-Token, X-Client-Id"
                 response.headers["Access-Control-Max-Age"] = "600"
                 response.headers["Vary"] = "Origin"
+        elif path in ("/", "/index.html") or response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["Cache-Control"] = "no-store"
+            # Deliver one-time per-launch bootstrap cookie for strict WebView2 token bootstrap
+            if self.bridge_server._strict_bootstrap_enabled:
+                bootstrap_val = self.bridge_server.issue_bootstrap_nonce()
+                response.set_cookie(
+                    _BOOTSTRAP_COOKIE_NAME,
+                    bootstrap_val,
+                    httponly=True,
+                    samesite="strict",
+                    path="/api/bridge-token",
+                    max_age=120,
+                )
+
+        # Apply hardening security headers to ALL responses (API and static assets)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = _PERMISSIONS_POLICY
+        response.headers["Content-Security-Policy"] = _BRIDGE_CSP
         return response
 
 
@@ -83,8 +123,12 @@ class BridgeServer:
         self._cached_memories_items = []
         self._last_memory_fetch = 0.0
         self._bridge_token_lock = threading.Lock()
+        self._bridge_token_ttl_seconds = 60 * 60  # 1 hour rotating bearer token
         self._bridge_token = secrets.token_urlsafe(32)
-        self._bridge_token_expires_at = time.monotonic() + 12 * 60 * 60
+        self._bridge_token_expires_at = time.monotonic() + self._bridge_token_ttl_seconds
+        self._strict_bootstrap_enabled = False
+        self._bootstrap_lock = threading.Lock()
+        self._bootstrap_nonces: Dict[str, float] = {}
         self._configured_origins = set()
         self._allowed_origins = {
             "http://127.0.0.1:8000",
@@ -164,12 +208,39 @@ class BridgeServer:
         host = headers.get("host", "").lower()
         return bool(origin and origin in self._allowed_origins and host in self._allowed_hosts)
 
+    def enable_strict_bootstrap(self):
+        """Enables one-time HttpOnly cookie bootstrap enforcement for /api/bridge-token."""
+        with self._bootstrap_lock:
+            self._strict_bootstrap_enabled = True
+
+    def issue_bootstrap_nonce(self, ttl_seconds: float = 120.0) -> str:
+        """Issues a short-lived single-use bootstrap nonce for WebView2 initial load."""
+        now = time.monotonic()
+        nonce = secrets.token_urlsafe(32)
+        with self._bootstrap_lock:
+            expired = [k for k, exp in self._bootstrap_nonces.items() if now >= exp]
+            for k in expired:
+                self._bootstrap_nonces.pop(k, None)
+            self._bootstrap_nonces[nonce] = now + max(5.0, float(ttl_seconds))
+        return nonce
+
+    def consume_bootstrap_nonce(self, nonce: Optional[str]) -> bool:
+        """Atomically validates and consumes a single-use bootstrap nonce."""
+        if not isinstance(nonce, str) or not nonce or not nonce.isascii():
+            return False
+        now = time.monotonic()
+        with self._bootstrap_lock:
+            exp = self._bootstrap_nonces.pop(nonce, None)
+            if exp is None or now >= exp:
+                return False
+            return True
+
     def _get_bridge_token(self) -> Dict[str, Any]:
         with self._bridge_token_lock:
             now = time.monotonic()
             if self._bridge_token_expires_at - now <= 60:
                 self._bridge_token = secrets.token_urlsafe(32)
-                self._bridge_token_expires_at = now + 12 * 60 * 60
+                self._bridge_token_expires_at = now + self._bridge_token_ttl_seconds
             return {
                 "token": self._bridge_token,
                 "expires_in": int(self._bridge_token_expires_at - now),
@@ -1340,7 +1411,10 @@ class BridgeServer:
 
         def get_vault_controller():
             if self.app_instance and hasattr(self.app_instance, "engine") and hasattr(self.app_instance.engine, "vault"):
-                return self.app_instance.engine.vault
+                vc = self.app_instance.engine.vault
+                if vc is not None and hasattr(vc, "enable_per_request_auth"):
+                    vc.enable_per_request_auth()
+                return vc
             from assistive.secure_vault import SecureVaultController
             data_dir = os.environ.get("SGCUBE_USER_DATA")
             if not data_dir:
@@ -1352,7 +1426,46 @@ class BridgeServer:
                     db_path=os.path.join(vault_dir, "vault.db"),
                     verifier_file=os.path.join(vault_dir, "vault_verifier.json")
                 )
+            self._standalone_vault.enable_per_request_auth()
             return self._standalone_vault
+
+        def _vault_client_id(request) -> str:
+            """Derives a deterministic client binding ID from the authenticated bridge token + X-Client-Id."""
+            auth_header = request.headers.get("authorization", "")
+            _, _, bearer_token = auth_header.partition(" ")
+            explicit_client = (request.headers.get("x-client-id", "") or "").strip()
+            import hashlib
+            raw = f"{bearer_token}:{explicit_client or 'default'}".encode("utf-8")
+            return hashlib.sha256(raw).hexdigest()
+
+        def _require_vault_operation_grant(request, vault, operation: str):
+            """
+            Enforces single-use, client-bound, expiring, operation-scoped authorization.
+            Never relies on global vault.is_unlocked() alone.
+            """
+            if not vault.is_unlocked():
+                return JSONResponse({"status": "error", "message": "Vault is locked. Unlock required."}, status_code=403)
+            grant_token = (request.headers.get("x-vault-auth-token", "") or "").strip()
+            client_id = _vault_client_id(request)
+            if not grant_token:
+                return JSONResponse(
+                    {"status": "error", "message": f"Single-use authorization required for {operation}."},
+                    status_code=403,
+                )
+            if not vault.consume_operation_grant(grant_token, client_id=client_id, operation=operation):
+                return JSONResponse(
+                    {"status": "error", "message": "Vault operation authorization invalid, expired, reused, or bound to another client."},
+                    status_code=403,
+                )
+            return None
+
+        _ALLOWED_VAULT_OPERATIONS = {
+            "LIST_RECORDS",
+            "SAVE_RECORD",
+            "REVEAL_RECORD",
+            "DELETE_RECORD",
+            "CHANGE_PASSWORD",
+        }
 
         async def get_vault_status(request):
             vault = get_vault_controller()
@@ -1364,8 +1477,56 @@ class BridgeServer:
                 "is_unlocked": st["is_unlocked"],
                 "is_locked_out": st["is_locked_out"],
                 "lockout_remaining_seconds": st.get("lockout_remaining_seconds", 0),
-                "record_count": st["record_count"]
+                "record_count": st["record_count"],
+                "per_request_auth": vault.is_per_request_auth_enabled(),
+                "kdf": vault.authenticator.get_kdf_metadata().get("kdf"),
+                "kdf_version": vault.authenticator.get_kdf_metadata().get("version"),
             })
+
+        async def post_vault_authorize(request):
+            """Verifies master password and issues a short-lived single-use client-bound grant."""
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"status": "error", "message": "Invalid JSON request."}, status_code=400)
+            master_pw = body.get("master_password", "")
+            operation = str(body.get("operation", "")).strip().upper()
+            if operation not in _ALLOWED_VAULT_OPERATIONS:
+                return JSONResponse({"status": "error", "message": "Unsupported vault operation."}, status_code=400)
+            vault = get_vault_controller()
+            if not vault.is_setup():
+                return JSONResponse({"status": "error", "message": "Vault is not configured."}, status_code=400)
+            if not master_pw:
+                return JSONResponse({"status": "error", "message": "Master password is required for authorization."}, status_code=400)
+            if not vault.authenticate(master_pw):
+                return JSONResponse({"status": "error", "message": "Invalid master password."}, status_code=401)
+            client_id = _vault_client_id(request)
+            grant_token = vault.issue_operation_grant(client_id=client_id, operation=operation, ttl_seconds=30.0)
+            if not grant_token:
+                return JSONResponse({"status": "error", "message": "Failed to issue operation authorization."}, status_code=500)
+            return JSONResponse({
+                "status": "ok",
+                "vault_auth_token": grant_token,
+                "operation": operation,
+                "expires_in": 30,
+            })
+
+        async def post_vault_change_password(request):
+            """Safely verifies old password, requires single-use grant, and migrates vault KDF/keys."""
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"status": "error", "message": "Invalid JSON request."}, status_code=400)
+            old_pw = body.get("old_password", "")
+            new_pw = body.get("new_password", "")
+            vault = get_vault_controller()
+            denied = _require_vault_operation_grant(request, vault, "CHANGE_PASSWORD")
+            if denied is not None:
+                return denied
+            ok, msg = vault.change_master_password(old_pw, new_pw)
+            if ok:
+                return JSONResponse({"status": "ok", "message": msg})
+            return JSONResponse({"status": "error", "message": msg}, status_code=400)
 
         async def post_vault_setup(request):
             try:
@@ -1392,7 +1553,7 @@ class BridgeServer:
                         if hasattr(eng, "local_memory") and eng.local_memory:
                             eng.local_memory.setup_password(master_pw, master_pw)
                 except Exception as e:
-                    logger.warning(f"[VAULT-SETUP] Syncing password across engines: {e}")
+                    logger.warning("[VAULT-SETUP] Syncing password across engines failed: %s", type(e).__name__)
                 return JSONResponse({"status": "ok", "message": "Secure password vault initialized and unlocked."})
             return JSONResponse({"status": "error", "message": "Failed to initialize vault."}, status_code=500)
 
@@ -1414,7 +1575,7 @@ class BridgeServer:
                             eng.security.authorize_session(60.0)
                             vault.sync_with_security_manager(eng.security)
                 except Exception as e:
-                    logger.warning(f"[VAULT-UNLOCK] Syncing auth across engines: {e}")
+                    logger.warning("[VAULT-UNLOCK] Syncing auth across engines failed: %s", type(e).__name__)
                 return JSONResponse({"status": "ok", "message": "Vault unlocked."})
             return JSONResponse({"status": "error", "message": "Invalid master password. Vault remains locked."}, status_code=401)
 
@@ -1425,8 +1586,9 @@ class BridgeServer:
 
         async def get_vault_records(request):
             vault = get_vault_controller()
-            if not vault.is_unlocked():
-                return JSONResponse({"status": "error", "message": "Vault is locked. Unlock required."}, status_code=403)
+            denied = _require_vault_operation_grant(request, vault, "LIST_RECORDS")
+            if denied is not None:
+                return denied
             raw_recs = vault.list_secure_records()
             clean_recs = [{
                 "key": r.get("key") or r.get("key_phrase") or r.get("record_id", ""),
@@ -1446,8 +1608,9 @@ class BridgeServer:
             if not key or not val:
                 return JSONResponse({"status": "error", "message": "Both service/key and secret value are required."}, status_code=400)
             vault = get_vault_controller()
-            if not vault.is_unlocked():
-                return JSONResponse({"status": "error", "message": "Vault is locked. Unlock before saving records."}, status_code=403)
+            denied = _require_vault_operation_grant(request, vault, "SAVE_RECORD")
+            if denied is not None:
+                return denied
             ok = vault.save_secure_record(key, val, category=cat)
             if ok:
                 return JSONResponse({"status": "ok", "message": f"Credential for '{key}' stored securely."})
@@ -1462,8 +1625,9 @@ class BridgeServer:
             if not key:
                 return JSONResponse({"status": "error", "message": "Record key is required."}, status_code=400)
             vault = get_vault_controller()
-            if not vault.is_unlocked():
-                return JSONResponse({"status": "error", "message": "Vault is locked. Unlock required to view secret."}, status_code=403)
+            denied = _require_vault_operation_grant(request, vault, "REVEAL_RECORD")
+            if denied is not None:
+                return denied
             val = vault.retrieve_secure_record(key)
             if val is None:
                 val = vault.retrieve_secure_record_by_query(key)
@@ -1480,8 +1644,9 @@ class BridgeServer:
             if not key:
                 return JSONResponse({"status": "error", "message": "Record key is required."}, status_code=400)
             vault = get_vault_controller()
-            if not vault.is_unlocked():
-                return JSONResponse({"status": "error", "message": "Vault is locked."}, status_code=403)
+            denied = _require_vault_operation_grant(request, vault, "DELETE_RECORD")
+            if denied is not None:
+                return denied
             ok = vault.delete_secure_record(key)
             if not ok:
                 ok = vault.delete_secure_record_by_query(key)
@@ -1630,7 +1795,14 @@ class BridgeServer:
             return JSONResponse({"status": "ok", "app": "SG-CUBE", "bridge": True})
 
         async def get_bridge_token(request):
-            return JSONResponse(self._get_bridge_token(), headers={"Cache-Control": "no-store"})
+            if self._strict_bootstrap_enabled:
+                bootstrap_cookie = request.cookies.get(_BOOTSTRAP_COOKIE_NAME)
+                if not self.consume_bootstrap_nonce(bootstrap_cookie):
+                    return JSONResponse({"detail": "Bootstrap authorization required."}, status_code=403)
+            resp = JSONResponse(self._get_bridge_token(), headers={"Cache-Control": "no-store"})
+            if self._strict_bootstrap_enabled:
+                resp.delete_cookie(_BOOTSTRAP_COOKIE_NAME, path="/api/bridge-token")
+            return resp
 
         routes = [
             Route("/api/health", get_health, methods=["GET"]),
@@ -1661,6 +1833,8 @@ class BridgeServer:
             Route("/api/vault/setup", post_vault_setup, methods=["POST"]),
             Route("/api/vault/unlock", post_vault_unlock, methods=["POST"]),
             Route("/api/vault/lock", post_vault_lock, methods=["POST"]),
+            Route("/api/vault/authorize", post_vault_authorize, methods=["POST"]),
+            Route("/api/vault/change-password", post_vault_change_password, methods=["POST"]),
             Route("/api/vault/records", get_vault_records, methods=["GET"]),
             Route("/api/vault/record", post_vault_record, methods=["POST"]),
             Route("/api/vault/record/reveal", post_vault_record_reveal, methods=["POST"]),

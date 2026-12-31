@@ -2812,28 +2812,28 @@ class VisionEngine:
         # --- NOTEPAD & TEXT ENTRY / CLIPBOARD INTENTS ---
         elif intent == "NOTEPAD_WRITE":
             text_val = route.get("params", {}).get("text", "")
-            print(f"[DIAGNOSTIC:STAGE_6] NOTEPAD_WRITE_CALLED: YES, text='{text_val}'")
+            print(f"[DIAGNOSTIC:STAGE_6] NOTEPAD_WRITE_CALLED: YES, char_count={len(text_val)}")
             try:
                 ok, spoken, details = self.notepad_controller.write_text(text_val)
-                print(f"[DIAGNOSTIC:STAGE_7] WRITE_TEXT_RESULT: success={ok}, spoken='{spoken}', details='{details}'")
+                print(f"[DIAGNOSTIC:STAGE_7] WRITE_TEXT_RESULT: success={ok}")
                 if not ok:
-                    print(f"[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in NOTEPAD_WRITE: {details}")
+                    print("[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in NOTEPAD_WRITE")
             except Exception as e:
-                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in NOTEPAD_WRITE: {e}")
+                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in NOTEPAD_WRITE: {type(e).__name__}")
                 raise
             self.last_action_summary = details
             self.response_manager.add_response(spoken, priority=2, force=True)
             return spoken
 
         elif intent == "NOTEPAD_SELECT_ALL":
-            print(f"[DIAGNOSTIC:STAGE_6] NOTEPAD_SELECT_ALL_CALLED: YES")
+            print("[DIAGNOSTIC:STAGE_6] NOTEPAD_SELECT_ALL_CALLED: YES")
             try:
                 ok, spoken, details = self.notepad_controller.select_all()
-                print(f"[DIAGNOSTIC:STAGE_7] SELECT_ALL_RESULT: success={ok}, spoken='{spoken}', details='{details}'")
+                print(f"[DIAGNOSTIC:STAGE_7] SELECT_ALL_RESULT: success={ok}")
                 if not ok:
-                    print(f"[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in NOTEPAD_SELECT_ALL: {details}")
+                    print("[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in NOTEPAD_SELECT_ALL")
             except Exception as e:
-                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in NOTEPAD_SELECT_ALL: {e}")
+                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in NOTEPAD_SELECT_ALL: {type(e).__name__}")
                 raise
             self.last_action_summary = details
             self.response_manager.add_response(spoken, priority=2, force=True)
@@ -2844,25 +2844,25 @@ class VisionEngine:
             print(f"[DIAGNOSTIC:STAGE_8] NOTEPAD_COPY_CALLED: YES, select_all_first={select_first}")
             try:
                 ok, spoken, details = self.notepad_controller.copy(select_all_first=select_first)
-                print(f"[DIAGNOSTIC:STAGE_8] NOTEPAD_COPY_RESULT: success={ok}, spoken='{spoken}', details='{details}'")
+                print(f"[DIAGNOSTIC:STAGE_8] NOTEPAD_COPY_RESULT: success={ok}")
                 if not ok:
-                    print(f"[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in NOTEPAD_COPY: {details}")
+                    print("[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in NOTEPAD_COPY")
             except Exception as e:
-                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in NOTEPAD_COPY: {e}")
+                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in NOTEPAD_COPY: {type(e).__name__}")
                 raise
             self.last_action_summary = details
             self.response_manager.add_response(spoken, priority=2, force=True)
             return spoken
 
         elif intent == "NOTEPAD_PASTE":
-            print(f"[DIAGNOSTIC:STAGE_9] NOTEPAD_PASTE_CALLED: YES")
+            print("[DIAGNOSTIC:STAGE_9] NOTEPAD_PASTE_CALLED: YES")
             try:
                 ok, spoken, details = self.notepad_controller.paste()
-                print(f"[DIAGNOSTIC:STAGE_9] NOTEPAD_PASTE_RESULT: success={ok}, spoken='{spoken}', details='{details}'")
+                print(f"[DIAGNOSTIC:STAGE_9] NOTEPAD_PASTE_RESULT: success={ok}")
                 if not ok:
-                    print(f"[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in NOTEPAD_PASTE: {details}")
+                    print("[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in NOTEPAD_PASTE")
             except Exception as e:
-                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in NOTEPAD_PASTE: {e}")
+                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in NOTEPAD_PASTE: {type(e).__name__}")
                 raise
             self.last_action_summary = details
             self.response_manager.add_response(spoken, priority=2, force=True)
@@ -2875,14 +2875,14 @@ class VisionEngine:
             return spoken
 
         elif intent == "NOTEPAD_OPEN" or (intent in ("AUTOMATION_OPEN_APP", "APP_CONTROL") and (route.get("target") == "notepad" or route.get("params", {}).get("app_name") == "notepad")):
-            print(f"[DIAGNOSTIC:STAGE_6] NOTEPAD_OPEN_CALLED: YES")
+            print("[DIAGNOSTIC:STAGE_6] NOTEPAD_OPEN_CALLED: YES")
             try:
                 ok, spoken, details = self.notepad_controller.open_notepad()
-                print(f"[DIAGNOSTIC:STAGE_7] OPEN_NOTEPAD_RESULT: success={ok}, spoken='{spoken}', details='{details}'")
+                print(f"[DIAGNOSTIC:STAGE_7] OPEN_NOTEPAD_RESULT: success={ok}")
                 if not ok:
-                    print(f"[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in OPEN_NOTEPAD: {details}")
+                    print("[DIAGNOSTIC:STAGE_10] FAILURE_CONDITION in OPEN_NOTEPAD")
             except Exception as e:
-                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in OPEN_NOTEPAD: {e}")
+                print(f"[DIAGNOSTIC:STAGE_10] EXCEPTION in OPEN_NOTEPAD: {type(e).__name__}")
                 raise
             self.last_action_summary = details
             self.response_manager.add_response(spoken, priority=2, force=True)

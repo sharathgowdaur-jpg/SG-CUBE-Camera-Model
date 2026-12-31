@@ -117,8 +117,46 @@ class APIKeyManager:
 
         self.load_all_credentials()
 
+    def _secure_retire_file(self, filepath: str) -> bool:
+        """ Overwrites a legacy plaintext/base64 credential file before removing it """
+        if not filepath or not os.path.isfile(filepath):
+            return False
+        try:
+            size = max(1, os.path.getsize(filepath))
+            with open(filepath, "r+b") as f:
+                f.write(b"\x00" * size)
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            pass
+        try:
+            os.unlink(filepath)
+            return True
+        except Exception:
+            return False
+
+    def _verify_saved_credentials_file(self, expected_keys: Dict[int, str]) -> bool:
+        """ Verifies that the saved DPAPI credential file can be read and decrypted cleanly """
+        try:
+            with open(self.cred_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            keys_data = data.get("keys", {})
+            for k_num in (1, 2, 3):
+                expected = expected_keys.get(k_num, "")
+                stored = keys_data.get(str(k_num), "")
+                if expected:
+                    if not stored or not stored.startswith(_DPAPI_PREFIX):
+                        return False
+                    if _deobfuscate(stored) != expected:
+                        return False
+            return True
+        except Exception:
+            return False
+
     def load_all_credentials(self):
         """ Loads all saved API keys and priority settings securely from disk """
+        self.migration_required = False
+        self.migration_error = ""
         if os.path.exists(self.cred_file):
             needs_upgrade = False
             all_recovered = True
@@ -130,11 +168,12 @@ class APIKeyManager:
                         try:
                             k_num = int(k_str)
                             if k_num in (1, 2, 3):
-                                self.keys[k_num] = _deobfuscate(val)
+                                decoded = _deobfuscate(val)
                                 if val and not val.startswith(_DPAPI_PREFIX):
                                     needs_upgrade = True
-                                if val and not self.keys[k_num]:
+                                if val and not decoded:
                                     all_recovered = False
+                                self.keys[k_num] = decoded
                         except Exception:
                             all_recovered = False
 
@@ -144,25 +183,84 @@ class APIKeyManager:
             except Exception:
                 print("[API-KEY-ERROR] Unable to load saved API-key settings.")
 
-            # One-time in-place upgrade of a base64 file left by an older build. Runs
-            # after the read handle is closed, and only when every stored value came
-            # back intact, so a decode failure can never overwrite a key with a blank.
-            if needs_upgrade and all_recovered and any(self.keys.values()) and _dpapi_available():
-                if self.save_all_credentials():
-                    print("[API-KEY] Stored credentials upgraded to DPAPI encryption.")
+            # One-time atomic upgrade of a legacy base64 file. Only runs when every
+            # stored value decoded cleanly AND DPAPI is available; verifies decryption
+            # round-trip before retiring legacy state.
+            if needs_upgrade:
+                if all_recovered and any(self.keys.values()) and _dpapi_available():
+                    expected_snapshot = dict(self.keys)
+                    if self._migrate_dict_to_dpapi(expected_snapshot, self.priority):
+                        print("[API-KEY] Stored credentials migrated to DPAPI encryption.")
+                    else:
+                        self.migration_required = True
+                        self.migration_error = "Legacy API-key migration failed; original file preserved."
+                        print("[API-KEY-ERROR] Legacy credential migration failed; please re-enter API keys in Settings.")
+                elif not _dpapi_available():
+                    # Do NOT keep legacy reversible credentials silently active without DPAPI.
+                    self.keys = {1: "", 2: "", 3: ""}
+                    self.migration_required = True
+                    self.migration_error = "Windows DPAPI is unavailable; please re-enter your API key on a supported Windows system."
+                    print("[API-KEY-WARN] Secure DPAPI storage unavailable; legacy credential migration skipped.")
 
         # Migration / fallback to single legacy key or environment variable
-        if not any(self.keys.values()):
+        if not any(self.keys.values()) and not self.migration_required:
             env_key = os.getenv("GEMINI_API_KEY")
             if env_key and not env_key.startswith("your_key") and len(env_key.strip()) > 10:
                 self.keys[1] = env_key.strip()
             elif os.path.exists(self.legacy_file):
                 try:
                     with open(self.legacy_file, "r", encoding="utf-8") as f:
-                        key = _deobfuscate(f.read().strip())
-                        if key and len(key) > 10:
-                            self.keys[1] = key
+                        raw_legacy = f.read().strip()
+                    key = _deobfuscate(raw_legacy)
+                    if key and len(key) > 10:
+                        if _dpapi_available():
+                            migrated = {1: key, 2: "", 3: ""}
+                            if self._migrate_dict_to_dpapi(migrated, self.priority):
+                                self.keys[1] = key
+                                self._secure_retire_file(self.legacy_file)
+                                print("[API-KEY] Legacy credential file migrated to DPAPI and retired.")
+                            else:
+                                self.migration_required = True
+                                self.migration_error = "Legacy credential migration failed; original file preserved."
+                        else:
+                            self.migration_required = True
+                            self.migration_error = "Windows DPAPI is unavailable; please re-enter your API key."
                 except Exception:
+                    self.migration_required = True
+                    self.migration_error = "Unable to read legacy API-key file."
+
+    def _migrate_dict_to_dpapi(self, keys_map: Dict[int, str], priority_list: List[int]) -> bool:
+        """
+        Atomically encrypts keys_map with DPAPI to a temp file, verifies round-trip
+        decryption on the temp file, and only then replaces self.cred_file.
+        """
+        temp_file = None
+        try:
+            encrypted_keys = {str(k): _obfuscate(v) for k, v in keys_map.items()}
+            # Verify every non-empty value uses DPAPI and round-trips identically
+            for k, orig in keys_map.items():
+                enc = encrypted_keys[str(k)]
+                if orig:
+                    if not enc.startswith(_DPAPI_PREFIX):
+                        return False
+                    if _deobfuscate(enc) != orig:
+                        return False
+
+            data = {"keys": encrypted_keys, "priority": priority_list}
+            temp_file = os.path.join(self.pref_dir, f"tmp_migrate_{secrets.token_hex(6)}.dat")
+            with open(temp_file, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_file, self.cred_file)
+            return self._verify_saved_credentials_file(keys_map)
+        except Exception:
+            return False
+        finally:
+            if temp_file and os.path.exists(temp_file):
+                try:
+                    os.unlink(temp_file)
+                except OSError:
                     pass
 
     def save_all_credentials(self) -> bool:
