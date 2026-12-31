@@ -53,7 +53,10 @@ Image.MAX_IMAGE_PIXELS = 25_000_000
 
 
 
-import sounddevice as sd
+try:
+    import sounddevice as sd
+except Exception:
+    sd = None
 
 
 

@@ -152,7 +152,11 @@ class OfflineVoiceLoop:
                 print(f"[OFFLINE-VOICE] Transcription error: {type(e).__name__}")
 
     def _run(self) -> None:
-        import sounddevice as sd
+        try:
+            import sounddevice as sd
+        except Exception as sd_err:
+            print(f"[OFFLINE-VOICE] Audio backend unavailable: {type(sd_err).__name__}")
+            return
         try:
             from .audio_input_manager import get_audio_input_manager
             stream_ctx = get_audio_input_manager().open_stream()
