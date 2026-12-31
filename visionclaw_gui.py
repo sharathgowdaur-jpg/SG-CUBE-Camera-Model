@@ -4681,7 +4681,7 @@ class SGCubeApp:
         self._last_frame_capture_time = 0.0
         self._last_display_frame_age = 0.0
 
-        self.gui_queue = queue.Queue()
+        self.gui_queue = queue.Queue(maxsize=256)
         self.event_listener = None
         self.web_mode = False
         self.web_window = None
@@ -4775,11 +4775,11 @@ class SGCubeApp:
 
 
 
-        self.mic_queue = queue.Queue()
+        self.mic_queue = queue.Queue(maxsize=32)
 
 
 
-        self.playback_queue = queue.Queue()
+        self.playback_queue = queue.Queue(maxsize=200)
 
 
 
@@ -12260,13 +12260,15 @@ class SGCubeApp:
 
 
 
-        if self.ai_running:
-
-
-
+        if self.ai_running and getattr(self, "ai_thread", None) and self.ai_thread.is_alive():
             return
 
+        # Clear stale flag if previous worker exited without cleanup
+        if self.ai_running and (not getattr(self, "ai_thread", None) or not self.ai_thread.is_alive()):
+            self.ai_running = False
 
+        # Guarantee single microphone owner: stop offline listener before opening Gemini mic stream
+        self._stop_offline_voice()
 
         if not api_key:
             self.set_gemini_state("API_AUTHENTICATING", "Resolving active Gemini API key")
@@ -12284,17 +12286,11 @@ class SGCubeApp:
         self.set_gemini_state("API_AUTHENTICATED", "Key verified and ready for Gemini Live connection")
 
         self.ai_running = True
-
-
+        self._manual_ai_stop = False
 
         print(f"[MAIN] MICROPHONE STARTED ({self.engine.key_manager.get_active_key_label()})")
 
-
-
-        self.ai_thread = threading.Thread(target=self._ai_worker_thread, args=(api_key,), daemon=True)
-
-
-
+        self.ai_thread = threading.Thread(target=self._ai_worker_thread, args=(api_key,), name="gemini-ai-worker", daemon=True)
         self.ai_thread.start()
 
 
@@ -12304,41 +12300,20 @@ class SGCubeApp:
 
 
     def stop_ai(self):
-
-
-
+        self._manual_ai_stop = True
         if not self.ai_running:
-
-
-
+            self._stop_offline_voice()
             return
 
-
-
         self.ai_running = False
-
-
-
         print("[MAIN] MICROPHONE STOPPED")
 
-
-
         with self.session_lock:
-
-
-
             self.active_session_id = None
 
-
-
         self.playback_stop_evt.set()
-
-
-
         self._clear_playback_queue()
-
-
-
+        self._stop_offline_voice()
         self.set_state("STOPPED")
 
 
@@ -14559,113 +14534,62 @@ class SGCubeApp:
 
             reason, _ = self.engine.key_manager.classify_failure(e)
             if reason == "LOCAL_APP_ERROR":
-                print(f"[AI-WORKER] Local application error: {e}. Keys remain valid, not failing over.")
-                self.set_gemini_state("GEMINI_CONNECTION_ERROR", f"Local application error: {e}")
-                self.gui_queue.put(("STATUS_UPDATE", f"APP ERROR: {type(e).__name__}"))
+                print(f"[AI-WORKER] Local application error: {type(e).__name__}. Keys remain valid, not failing over.")
+                self.ai_running = False
+                self.set_gemini_state("GEMINI_CONNECTION_ERROR", f"Local application error: {type(e).__name__}")
+                try:
+                    self.gui_queue.put_nowait(("STATUS_UPDATE", f"APP ERROR: {type(e).__name__}"))
+                except queue.Full:
+                    pass
                 return
 
-
-
             curr_key_num = self.engine.key_manager.active_key_num or 1
-
-
-
             next_key = self.engine.key_manager.get_next_failover_key(curr_key_num, error=e)
 
-
-
-            if next_key and self.current_state not in ("SLEEPING", "STOPPED", "CLOSED"):
-
-
-
+            if next_key and self.current_state not in ("SLEEPING", "STOPPED", "CLOSED") and not getattr(self, "_manual_ai_stop", False):
                 next_num, next_val = next_key
-
-
-
                 print(f"[FAILOVER] Key {curr_key_num} failed -> Failing over to Key {next_num}")
                 turn_metrics.record_event("key_failover")
-
-
-
                 self.stop_ai()
-
-
-
                 try:
-
-
-
                     self.root.after(500, lambda: self.start_ai(next_val))
-
-
-
                 except Exception:
-
-
-
                     threading.Timer(0.5, lambda: self.start_ai(next_val)).start()
-
-
-
             else:
-
-
-
                 print("[FAILOVER] All configured Gemini API keys failed or on cooldown.")
                 turn_metrics.record_event("all_keys_failed")
+                # CRITICAL: Clear ai_running BEFORE entering offline mode so network
+                # recovery calling start_ai() can restart Gemini cleanly!
+                self.ai_running = False
+                if not getattr(self, "_manual_ai_stop", False) and self.current_state not in ("SLEEPING", "STOPPED", "CLOSED"):
+                    self.set_state("DISCONNECTED")
+                    self._start_offline_voice()
 
-
-
-                self.set_state("DISCONNECTED")
-                self._start_offline_voice()
-
-
-
-            self.gui_queue.put(("AI_STOPPED", str(e)))
-
-
+            try:
+                self.gui_queue.put_nowait(("AI_STOPPED", type(e).__name__))
+            except queue.Full:
+                pass
 
         finally:
-
-
-
+            # Never leave stale running flag after worker exits
+            self.ai_running = False
             if mic_stream:
-
-
-
                 try:
-
-
-
                     mic_stream.stop()
-
-
-
                     mic_stream.close()
-
-
-
                 except Exception:
-
-
-
                     pass
 
-
-
-
-
-
-
-            loop.run_until_complete(loop.shutdown_asyncgens())
-
-
-
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
             loop.close()
 
-
-
-            self.gui_queue.put(("AI_STOPPED", None))
+            try:
+                self.gui_queue.put_nowait(("AI_STOPPED", None))
+            except queue.Full:
+                pass
 
 
 

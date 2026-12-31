@@ -67,19 +67,25 @@ class AudioArbiter:
 
     def __init__(self):
         self._state_lock = threading.RLock()
+        self._cond = threading.Condition(self._state_lock)
         self.current_owner: Optional[str] = None
         self.current_priority: int = 999
         self.current_session_start: float = 0.0
         self.preempt_callbacks: Dict[str, Any] = {}
         self._playback_active = threading.Event()
+        self.total_preemptions: int = 0
+        self.total_safety_timeouts: int = 0
 
     def acquire(self, priority: int = PRIORITY_SPEECH, source_tag: str = "ASSISTANT") -> PlaybackSession:
         """ Returns a context manager session for playback """
         return PlaybackSession(self, priority, source_tag)
 
     def _request_ownership(self, priority: int, source_tag: str) -> bool:
-        with self._state_lock:
-            now = time.time()
+        preempt_cb = None
+        preempted_tag = None
+
+        with self._cond:
+            now = time.monotonic()
             # If already owned by same tag, allow continuation
             if self.current_owner == source_tag:
                 self.current_priority = priority
@@ -89,43 +95,59 @@ class AudioArbiter:
 
             # If current playback is lower priority (higher number), preempt it
             if self.current_owner is not None and priority < self.current_priority:
-                logger.info(f"[ARBITER] Preempting '{self.current_owner}' (prio={self.current_priority}) for '{source_tag}' (prio={priority})")
-                self._notify_preempt(self.current_owner)
+                preempted_tag = self.current_owner
+                preempt_cb = self.preempt_callbacks.get(preempted_tag)
+                logger.info(f"[ARBITER] Preempting '{preempted_tag}' (prio={self.current_priority}) for '{source_tag}' (prio={priority})")
+                self.total_preemptions += 1
                 self.current_owner = source_tag
                 self.current_priority = priority
                 self.current_session_start = now
                 self._playback_active.set()
-                return True
-
-            # If no active owner or previous owner held for > 30s (safety timeout), grant ownership
-            if self.current_owner is None or (now - self.current_session_start > 30.0):
+                self._cond.notify_all()
+            elif self.current_owner is None or (now - self.current_session_start > 30.0):
+                if self.current_owner is not None:
+                    self.total_safety_timeouts += 1
                 self.current_owner = source_tag
                 self.current_priority = priority
                 self.current_session_start = now
                 self._playback_active.set()
                 logger.debug(f"[ARBITER] Ownership granted to '{source_tag}' (prio={priority})")
                 return True
+            else:
+                # Release lock while waiting via Condition variable (instant wakeup on release)
+                deadline = now + 0.4
+                while self.current_owner is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(timeout=remaining)
+                    if priority < self.current_priority and self.current_owner is not None:
+                        preempted_tag = self.current_owner
+                        preempt_cb = self.preempt_callbacks.get(preempted_tag)
+                        self.total_preemptions += 1
+                        break
 
-            # Otherwise, busy wait up to 0.4s for lower or equal priority session to clear
-            wait_start = time.time()
-            while self.current_owner is not None and (time.time() - wait_start < 0.4):
-                time.sleep(0.02)
-                if self.current_owner is None:
-                    break
+                self.current_owner = source_tag
+                self.current_priority = priority
+                self.current_session_start = time.monotonic()
+                self._playback_active.set()
 
-            self.current_owner = source_tag
-            self.current_priority = priority
-            self.current_session_start = time.time()
-            self._playback_active.set()
-            return True
+        # Notify preempt callback OUTSIDE the state lock to prevent deadlocks
+        if preempt_cb and callable(preempt_cb):
+            try:
+                preempt_cb()
+            except Exception as e:
+                logger.error(f"[ARBITER] Preempt callback error for '{preempted_tag}': {e}")
+        return True
 
     def _release_ownership(self, source_tag: str):
-        with self._state_lock:
+        with self._cond:
             if self.current_owner == source_tag:
                 logger.debug(f"[ARBITER] Released ownership from '{source_tag}'")
                 self.current_owner = None
                 self.current_priority = 999
                 self._playback_active.clear()
+                self._cond.notify_all()
 
     def register_preempt_callback(self, source_tag: str, callback):
         """ Registers a cancellation callback if a higher priority audio source preempts """
@@ -154,7 +176,9 @@ class AudioArbiter:
                 "active": self._playback_active.is_set(),
                 "current_owner": self.current_owner,
                 "current_priority": self.current_priority,
-                "duration_s": round(time.time() - self.current_session_start, 2) if self.current_owner else 0.0
+                "duration_s": round(time.monotonic() - self.current_session_start, 2) if self.current_owner else 0.0,
+                "total_preemptions": self.total_preemptions,
+                "total_safety_timeouts": self.total_safety_timeouts,
             }
 
 

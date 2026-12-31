@@ -1305,6 +1305,10 @@ class BridgeServer:
             diag = self.run_system_diagnostics()
             return JSONResponse(diag)
 
+        async def get_runtime_diagnostics(request):
+            from assistive.runtime_diagnostics import get_runtime_diagnostics as _get_rt
+            return JSONResponse(_get_rt().snapshot())
+
         async def get_api_usage(request):
             tracker = self._get_usage_tracker()
             km = self._get_key_manager()
@@ -1824,6 +1828,7 @@ class BridgeServer:
             Route("/api/setup/api-key/save", post_save_api_key, methods=["POST"]),
             Route("/api/setup/api-key/remove", post_remove_api_key, methods=["POST"]),
             Route("/api/setup/diagnostics", get_diagnostics, methods=["GET"]),
+            Route("/api/diagnostics/runtime", get_runtime_diagnostics, methods=["GET"]),
             Route("/api/setup/complete", post_complete_setup, methods=["POST"]),
             Route("/api/setup/reset", post_reset_setup, methods=["POST"]),
             Route("/api/people", get_people, methods=["GET"]),

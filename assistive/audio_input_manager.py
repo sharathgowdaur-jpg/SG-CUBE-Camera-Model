@@ -43,12 +43,101 @@ except Exception:
 logger = logging.getLogger("AudioInputManager")
 
 
+# Authoritative SG CUBE Audio Stream Contract
+TARGET_SAMPLE_RATE = 16000
+TARGET_CHANNELS = 1
+TARGET_FRAME_SAMPLES = 1024
+TARGET_FRAME_BYTES = TARGET_FRAME_SAMPLES * 2  # 2048 bytes (64ms @ 16kHz mono int16)
+SUPPORTED_SAMPLE_RATES = (16000, 22050, 32000, 44100, 48000, 96000)
+
+
+class StreamingResampler:
+    """
+    Continuous, stateful resampler converting mono float32 audio from supported
+    native sample rates (16k, 22.05k, 32k, 44.1k, 48k, 96k) into exact
+    1024-sample (2048-byte, 64ms) 16kHz mono int16 PCM frames with zero gaps,
+    drift, or callback-boundary discontinuities.
+    """
+
+    def __init__(self, native_sr: int, target_sr: int = TARGET_SAMPLE_RATE, frame_samples: int = TARGET_FRAME_SAMPLES):
+        if native_sr not in SUPPORTED_SAMPLE_RATES:
+            raise ValueError(f"Unsupported input sample rate: {native_sr} Hz. Supported: {SUPPORTED_SAMPLE_RATES}")
+        self.native_sr = int(native_sr)
+        self.target_sr = int(target_sr)
+        self.frame_samples = int(frame_samples)
+        self._ratio = self.native_sr / float(self.target_sr)
+        self._pos = 0.0
+        self._tail_sample: Optional[float] = None
+        self._pending = np.zeros(0, dtype=np.int16)
+
+    def push(self, mono_int16: np.ndarray, gain: float = 1.0) -> List[bytes]:
+        if mono_int16.size == 0:
+            return []
+
+        x = mono_int16.astype(np.float32)
+
+        if self.native_sr == self.target_sr:
+            resampled = x
+        else:
+            # Prepend last sample from previous chunk for continuous linear interpolation
+            if self._tail_sample is not None:
+                x = np.concatenate(([self._tail_sample], x))
+                self._pos += 1.0
+            self._tail_sample = float(x[-1])
+
+            n = x.size
+            if n < 2 or self._pos >= n - 1:
+                self._pos = max(0.0, self._pos - max(0, n - 1))
+                return []
+
+            out_count = int(np.floor((n - 1 - self._pos) / self._ratio)) + 1
+            if out_count <= 0:
+                return []
+
+            idx = self._pos + np.arange(out_count, dtype=np.float64) * self._ratio
+            i0 = np.floor(idx).astype(np.int64)
+            frac = (idx - i0).astype(np.float32)
+            i1 = np.minimum(i0 + 1, n - 1)
+            resampled = x[i0] * (1.0 - frac) + x[i1] * frac
+            self._pos = float(idx[-1] + self._ratio) - (n - 1)
+
+        # Digital gain adjustment with soft-knee limiting to prevent clipping
+        if gain != 1.0 and resampled.size > 0:
+            amplified = resampled * float(gain)
+            if float(np.max(np.abs(amplified))) > 30000.0:
+                resampled = np.tanh(amplified / 32768.0) * 32000.0
+            else:
+                resampled = amplified
+
+        out_int16 = np.clip(resampled, -32768.0, 32767.0).astype(np.int16)
+
+        if self._pending.size > 0:
+            combined = np.concatenate((self._pending, out_int16))
+        else:
+            combined = out_int16
+
+        frames: List[bytes] = []
+        offset = 0
+        total = combined.size
+        while offset + self.frame_samples <= total:
+            frames.append(combined[offset:offset + self.frame_samples].tobytes())
+            offset += self.frame_samples
+        self._pending = combined[offset:].copy()
+        return frames
+
+    def reset(self):
+        self._pos = 0.0
+        self._tail_sample = None
+        self._pending = np.zeros(0, dtype=np.int16)
+
+
 class AudioInputStreamWrapper:
     """
     Wraps an underlying sounddevice RawInputStream while providing
-    transparent channel downmixing, 48kHz->16kHz decimation, and digital gain.
-    Always delivers 1024 samples (2048 bytes) of 16kHz mono int16 PCM.
-    Supports both callback mode and synchronous .read() mode.
+    lightweight real-time capture, continuous stateful resampling across
+    16k/22.05k/32k/44.1k/48k/96kHz, stereo-to-mono downmixing, soft-limited gain,
+    and a bounded low-latency queue delivering exact 1024-sample (2048-byte, 64ms)
+    16kHz mono int16 PCM frames.
     """
     def __init__(
         self,
@@ -56,7 +145,8 @@ class AudioInputStreamWrapper:
         native_sr: int,
         native_ch: int,
         user_callback: Optional[Callable] = None,
-        gain: float = 1.0
+        gain: float = 1.0,
+        max_queue_frames: int = 32,
     ):
         self.device_idx = device_idx
         self.native_sr = native_sr
@@ -65,100 +155,75 @@ class AudioInputStreamWrapper:
         self.gain = gain
         self._stream: Optional[sd.RawInputStream] = None
         self._is_running = False
-        self.chunk_queue: Optional[queue.Queue] = queue.Queue(maxsize=100) if user_callback is None else None
+        self._max_queue_frames = max(4, min(int(max_queue_frames), 256))
+        self.chunk_queue: Optional[queue.Queue] = (
+            queue.Queue(maxsize=self._max_queue_frames) if user_callback is None else None
+        )
+        self._resampler = StreamingResampler(
+            native_sr=self.native_sr if self.native_sr in SUPPORTED_SAMPLE_RATES else TARGET_SAMPLE_RATE
+        )
 
-        # Calculate blocksize
-        if self.native_sr == 48000:
-            # 3072 samples at 48kHz = 64ms = exactly 1024 samples at 16kHz after 3:1 decimation
-            self.native_blocksize = 3072
-        else:
-            self.native_blocksize = 1024
+        # Pick native blocksize approximating ~64ms per callback
+        self.native_blocksize = max(256, int(round(self.native_sr * 0.064)))
 
+        # Lightweight real-time diagnostic counters (no printing in callback!)
         self._callback_count = 0
-        self._last_log_time = 0.0
-        self._last_cb_time = 0.0
+        self._overflow_count = 0
+        self._dropped_frames = 0
+        self._last_cb_duration_ms = 0.0
+        self._max_cb_duration_ms = 0.0
+        self._last_frame_ts = 0.0
+        self._last_queue_age_ms = 0.0
 
         def internal_callback(indata, frames, time_info, status):
-            t_start = time.time()
-            cb_interval_ms = (t_start - self._last_cb_time) * 1000.0 if self._last_cb_time > 0.0 else 0.0
-            self._last_cb_time = t_start
+            t_start = time.perf_counter()
             self._callback_count += 1
-            cb_idx = self._callback_count
-            now_ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-            overflow = bool(status.input_overflow) if status else False
-            if status:
-                print(f"[{now_ts}] [MIC-STATUS] Stream status={status} (overflow={overflow})")
+            if status and getattr(status, "input_overflow", False):
+                self._overflow_count += 1
             try:
-                # Convert buffer to int16 numpy array
                 raw_samples = np.frombuffer(indata, dtype=np.int16)
+                if raw_samples.size == 0:
+                    return
 
-                # Channel downmix to mono if multi-channel
-                if self.native_ch > 1 and len(raw_samples) >= self.native_ch:
-                    reshaped = raw_samples.reshape(-1, self.native_ch)
-                    # Average channels across axis 1
-                    mono = np.mean(reshaped.astype(np.int32), axis=1).astype(np.int16)
+                # Downmix multi-channel to mono safely
+                if self.native_ch > 1 and raw_samples.size >= self.native_ch:
+                    usable = (raw_samples.size // self.native_ch) * self.native_ch
+                    reshaped = raw_samples[:usable].reshape(-1, self.native_ch)
+                    mono = np.mean(reshaped, axis=1, dtype=np.float32).astype(np.int16)
                 else:
                     mono = raw_samples
 
-                # Sample rate conversion to 16000Hz with anti-alias filtering
-                if self.native_sr == 48000:
-                    try:
-                        import scipy.signal
-                        mono_16k = scipy.signal.resample_poly(mono.astype(np.float32), 1, 3).astype(np.int16)
-                    except Exception:
-                        kernel = np.array([1, 2, 3, 2, 1], dtype=np.float32) / 9.0
-                        filtered = np.convolve(mono.astype(np.float32), kernel, mode='same')
-                        mono_16k = filtered[::3].astype(np.int16)
-                elif self.native_sr == 44100:
-                    # Linear decimation/interpolation fallback
-                    target_len = int(len(mono) * (16000 / 44100))
-                    indices = np.linspace(0, len(mono) - 1, target_len).astype(np.int32)
-                    mono_16k = mono[indices]
-                else:
-                    mono_16k = mono
+                out_frames = self._resampler.push(mono, gain=self.gain)
+                now_mono = time.monotonic()
 
-                # Digital gain adjustment with soft-limiting protection
-                if self.gain != 1.0 and len(mono_16k) > 0:
-                    amplified = mono_16k.astype(np.float32) * self.gain
-                    peak_val = float(np.max(np.abs(amplified)))
-                    if peak_val > 30000.0:
-                        # Soft-knee compression to prevent harsh integer clipping at +/-32767
-                        normalized = amplified / 32768.0
-                        compressed = np.tanh(normalized) * 32000.0
-                        mono_16k = compressed.astype(np.int16)
-                    else:
-                        mono_16k = np.clip(amplified, -32768.0, 32767.0).astype(np.int16)
-
-                out_bytes = mono_16k.tobytes()
-                proc_time_ms = (time.time() - t_start) * 1000.0
-                raw_rms = float(np.sqrt(np.mean(raw_samples.astype(np.float64)**2))) if len(raw_samples) > 0 else 0.0
-                raw_peak = int(np.max(np.abs(raw_samples))) if len(raw_samples) > 0 else 0
-                conv_rms = float(np.sqrt(np.mean(mono_16k.astype(np.float64)**2))) if len(mono_16k) > 0 else 0.0
-                conv_peak = int(np.max(np.abs(mono_16k))) if len(mono_16k) > 0 else 0
-
-                should_log = (cb_idx <= 3) or (conv_rms > 250.0) or (t_start - self._last_log_time >= 1.5)
-                if should_log:
-                    self._last_log_time = t_start
-                    print(f"[{now_ts}] [MIC-03] Callback executed (frame_count={cb_idx}, frames={frames}, interval={cb_interval_ms:.1f}ms, overflow={overflow}, raw_bytes={len(indata)}, ch={self.native_ch})")
-                    print(f"[{now_ts}] [MIC-04] Audio input level measured (frame_count={cb_idx}, raw_RMS={raw_rms:.2f}, raw_Peak={raw_peak})")
-                    print(f"[{now_ts}] [MIC-05] Audio converted (frame_count={cb_idx}, samples={len(mono_16k)}, bytes={len(out_bytes)}, 16kHz mono int16, RMS={conv_rms:.2f}, Peak={conv_peak}, proc_time={proc_time_ms:.2f}ms)")
-
-                if self.user_callback is not None:
-                    try:
-                        self.user_callback(out_bytes, len(mono_16k), time_info, status, cb_idx=cb_idx, rms=conv_rms, peak=conv_peak)
-                    except TypeError:
-                        self.user_callback(out_bytes, len(mono_16k), time_info, status)
-                elif self.chunk_queue is not None:
-                    try:
-                        self.chunk_queue.put_nowait(out_bytes)
-                    except queue.Full:
+                for frame_bytes in out_frames:
+                    self._last_frame_ts = now_mono
+                    if self.user_callback is not None:
                         try:
-                            self.chunk_queue.get_nowait()
-                            self.chunk_queue.put_nowait(out_bytes)
-                        except Exception:
-                            pass
+                            self.user_callback(frame_bytes, TARGET_FRAME_SAMPLES, time_info, status)
+                        except TypeError:
+                            self.user_callback(frame_bytes, TARGET_FRAME_SAMPLES)
+                    elif self.chunk_queue is not None:
+                        try:
+                            self.chunk_queue.put_nowait((now_mono, frame_bytes))
+                        except queue.Full:
+                            # Prefer fresh audio over stale audio: drop oldest frame
+                            try:
+                                self.chunk_queue.get_nowait()
+                                self._dropped_frames += 1
+                            except queue.Empty:
+                                pass
+                            try:
+                                self.chunk_queue.put_nowait((now_mono, frame_bytes))
+                            except queue.Full:
+                                self._dropped_frames += 1
             except Exception as cb_err:
-                logger.debug(f"[AUDIO-INPUT] Callback processing error: {cb_err}")
+                logger.debug("[AUDIO-INPUT] Callback error: %s", type(cb_err).__name__)
+            finally:
+                dur_ms = (time.perf_counter() - t_start) * 1000.0
+                self._last_cb_duration_ms = dur_ms
+                if dur_ms > self._max_cb_duration_ms:
+                    self._max_cb_duration_ms = dur_ms
 
         # Instantiate underlying RawInputStream
         self._stream = sd.RawInputStream(
@@ -170,12 +235,30 @@ class AudioInputStreamWrapper:
             callback=internal_callback
         )
 
-    def read(self, frames: int = 1024) -> Tuple[bytes, bool]:
-        """ Reads the next normalized 16kHz mono PCM chunk (frames samples) """
+    def get_diagnostics(self) -> Dict[str, Any]:
+        q_depth = self.chunk_queue.qsize() if self.chunk_queue is not None else 0
+        return {
+            "callback_count": self._callback_count,
+            "overflow_count": self._overflow_count,
+            "dropped_frames": self._dropped_frames,
+            "queue_depth": q_depth,
+            "queue_max": self._max_queue_frames,
+            "last_cb_duration_ms": round(self._last_cb_duration_ms, 3),
+            "max_cb_duration_ms": round(self._max_cb_duration_ms, 3),
+            "last_queue_age_ms": round(self._last_queue_age_ms, 2),
+            "native_sr": self.native_sr,
+            "target_sr": TARGET_SAMPLE_RATE,
+            "frame_samples": TARGET_FRAME_SAMPLES,
+            "frame_bytes": TARGET_FRAME_BYTES,
+        }
+
+    def read(self, frames: int = TARGET_FRAME_SAMPLES) -> Tuple[bytes, bool]:
+        """ Reads the next normalized 16kHz mono PCM chunk (exact 2048 bytes for 1024 frames) """
         if self.chunk_queue is None:
             raise RuntimeError("read() only available when stream opened without a callback")
         try:
-            chunk = self.chunk_queue.get(timeout=2.0)
+            ts, chunk = self.chunk_queue.get(timeout=2.0)
+            self._last_queue_age_ms = max(0.0, (time.monotonic() - ts) * 1000.0)
             return chunk, False
         except queue.Empty:
             return b"\x00" * (frames * 2), True

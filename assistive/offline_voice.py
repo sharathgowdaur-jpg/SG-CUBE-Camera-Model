@@ -11,6 +11,7 @@ While disconnected this loop listens instead:
 Every 60 s it checks whether Gemini's host is reachable again and asks the app to reconnect.
 """
 
+import queue
 import socket
 import threading
 import time
@@ -59,7 +60,12 @@ class OfflineVoiceLoop:
         self._transcriber = transcriber
         self._gate = speech_gate
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        self._tx_thread: Optional[threading.Thread] = None
+        self._tx_queue: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=2)
+        self._dropped_utterances = 0
+        self._stream_errors = 0
         self._last_notice = 0.0
         self._announced = False
         self._reset_capture()
@@ -72,27 +78,78 @@ class OfflineVoiceLoop:
         return self._thread is not None and self._thread.is_alive()
 
     def start(self) -> None:
-        if self.running and not self._stop.is_set():
-            return
-        # A reconnect attempt that failed at once can land here while the previous
-        # thread is still closing its mic stream; wait for it rather than skip the restart.
-        if self._thread and self._thread is not threading.current_thread():
-            self._thread.join(timeout=3.0)
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="offline-voice", daemon=True)
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self.running and not self._stop.is_set():
+                return
+            # Wait for any previous thread to finish releasing its mic stream
+            if self._thread and self._thread is not threading.current_thread():
+                self._thread.join(timeout=3.0)
+            if self._tx_thread and self._tx_thread is not threading.current_thread():
+                try:
+                    self._tx_queue.put_nowait(None)
+                except queue.Full:
+                    pass
+                self._tx_thread.join(timeout=2.0)
+            # Drain stale queued utterances
+            while not self._tx_queue.empty():
+                try:
+                    self._tx_queue.get_nowait()
+                except queue.Empty:
+                    break
+            self._stop.clear()
+            self._tx_thread = threading.Thread(target=self._transcription_worker, name="offline-whisper", daemon=True)
+            self._tx_thread.start()
+            self._thread = threading.Thread(target=self._run, name="offline-voice", daemon=True)
+            self._thread.start()
         if not self._announced:  # once per outage, not after every failed reconnect
             self._announced = True
             self.speak("I can't reach Gemini, so I'm listening offline for local commands.")
 
     def stop(self) -> None:
-        """Gemini is back. (A reconnect attempt stops the thread itself and keeps _announced.)"""
-        self._stop.set()
-        t = self._thread
-        if t and t is not threading.current_thread():
-            t.join(timeout=3.0)
-        self._thread = None
-        self._announced = False
+        """Gemini is back or app stopping. Confirms thread shutdown cleanly."""
+        with self._lifecycle_lock:
+            self._stop.set()
+            t = self._thread
+            tx = self._tx_thread
+            try:
+                self._tx_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            if t and t is not threading.current_thread():
+                t.join(timeout=3.0)
+            if tx and tx is not threading.current_thread():
+                tx.join(timeout=2.0)
+            self._thread = None
+            self._tx_thread = None
+            self._announced = False
+
+    def _enqueue_utterance(self, pcm: bytes) -> None:
+        """Non-blocking bounded enqueue so Whisper never stalls microphone reads."""
+        try:
+            self._tx_queue.put_nowait(pcm)
+        except queue.Full:
+            try:
+                self._tx_queue.get_nowait()
+                self._dropped_utterances += 1
+            except queue.Empty:
+                pass
+            try:
+                self._tx_queue.put_nowait(pcm)
+            except queue.Full:
+                self._dropped_utterances += 1
+
+    def _transcription_worker(self) -> None:
+        while not self._stop.is_set():
+            try:
+                pcm = self._tx_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if pcm is None:
+                break
+            try:
+                self.handle_utterance(pcm)
+            except Exception as e:
+                print(f"[OFFLINE-VOICE] Transcription error: {type(e).__name__}")
 
     def _run(self) -> None:
         import sounddevice as sd
@@ -102,23 +159,35 @@ class OfflineVoiceLoop:
         except Exception:
             stream_ctx = sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=FRAME)
         next_check = time.monotonic() + RECONNECT_CHECK_S
-        with stream_ctx as stream:
-            while not self._stop.is_set() and self.should_run():
-                data, _ = stream.read(FRAME)
-                self.feed(bytes(data))
-                if self.on_network_back and time.monotonic() >= next_check:
-                    next_check = time.monotonic() + RECONNECT_CHECK_S
-                    if gemini_reachable():
-                        self._stop.set()
-                        self.on_network_back()
+        try:
+            with stream_ctx as stream:
+                while not self._stop.is_set() and self.should_run():
+                    try:
+                        data, _overflow = stream.read(FRAME)
+                    except Exception as read_err:
+                        self._stream_errors += 1
+                        print(f"[OFFLINE-VOICE] Stream read error ({self._stream_errors}): {type(read_err).__name__}")
+                        time.sleep(0.2)
+                        if self._stream_errors >= 5:
+                            break
+                        continue
+                    self._stream_errors = 0
+                    self.feed(bytes(data), async_transcribe=True)
+                    if self.on_network_back and time.monotonic() >= next_check:
+                        next_check = time.monotonic() + RECONNECT_CHECK_S
+                        if gemini_reachable():
+                            self._stop.set()
+                            self.on_network_back()
+        except Exception as outer_err:
+            print(f"[OFFLINE-VOICE] Worker exited on error: {type(outer_err).__name__}")
 
     # --- capture (testable without a microphone) ------------------------------------
     def _reset_capture(self) -> None:
         self._pre_roll, self._chunks = [], []
         self._in_speech, self._silence = False, 0
 
-    def feed(self, pcm: bytes) -> Optional[str]:
-        """Process one 1024-sample frame; returns the reply when an utterance completes."""
+    def feed(self, pcm: bytes, async_transcribe: bool = False) -> Optional[str]:
+        """Process one 1024-sample frame; returns the reply when an utterance completes (sync mode)."""
         if self.is_speaking():
             self._last_tts_end = time.monotonic()
             self._reset_capture()
@@ -136,10 +205,12 @@ class OfflineVoiceLoop:
             self._silence = 0
             if len(self._chunks) < MAX_SPEECH_FRAMES:
                 return None
-            # The cap must also hold during non-stop sound (music, a fan); the password
-            # capture this mirrors only checks it in silence, so loud noise never ends it.
+            # The cap must also hold during non-stop sound (music, a fan)
             audio = b"".join(self._chunks)
             self._reset_capture()
+            if async_transcribe:
+                self._enqueue_utterance(audio)
+                return None
             return self.handle_utterance(audio)
         self._pre_roll = (self._pre_roll + [pcm])[-PRE_ROLL_FRAMES:]
         if not self._in_speech:
@@ -150,6 +221,9 @@ class OfflineVoiceLoop:
                 or len(self._chunks) >= MAX_SPEECH_FRAMES:
             audio = b"".join(self._chunks)
             self._reset_capture()
+            if async_transcribe:
+                self._enqueue_utterance(audio)
+                return None
             return self.handle_utterance(audio)
         return None
 
