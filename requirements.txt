@@ -30,7 +30,7 @@ livekit>=1.0.0
 # Web UI (without these the app quietly falls back to the old Tkinter window)
 pywebview>=6.2.1
 starlette>=1.7.0
-uvicorn>=0.54.0
+uvicorn>=0.58.0
 # Voice volume control and audio-session routing
 pycaw>=20260927
 comtypes>=1.5.1
