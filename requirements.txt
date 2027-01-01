@@ -39,7 +39,7 @@ pyperclip>=1.8.2
 pytesseract>=0.3.13
 # Voice password: speech detection + local transcription (the challenge cannot pass without them)
 faster-whisper>=1.2.1
-silero-vad>=6.2.3
+silero-vad>=6.3
 torch>=2.14.1
 # Optional, not installed by default: speaker verification (ECAPA) in the voice password.
 # pip install speechbrain
