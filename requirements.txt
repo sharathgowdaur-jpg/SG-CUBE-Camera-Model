@@ -13,7 +13,7 @@ pytest>=9.2.0
 
 # SG CUBE Assistive, Security V2, Automation & Hardware Interop
 argon2-cffi>=23.1.0
-cryptography>=42.0.0
+cryptography>=51.0.1
 jellyfish>=1.0.0
 pyautogui>=0.9.54
 mss>=9.0.0
